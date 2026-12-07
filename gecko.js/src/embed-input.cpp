@@ -14,12 +14,16 @@ void do_mouse(int evType, int x, int y, int button, int clickCount,
   nsIWidget* widget = nsContentUtils::GetWidget(ps, &offset);
   if (!widget || !pc) return;
 
+  const LayoutDeviceIntPoint ref =
+      nsContentUtils::ToWidgetPoint(CSSPoint(x, y), offset, pc);
+
   // Outside-click rollup: native widgets roll popups up when you click off them
   // (the widget's rollup listener); the headless widget never delivers that, so do
   // it here. On a mousedown outside every open popup, roll them all up and consume
   // the click so it doesn't also fall through to content -- matching native menu
   // behavior. Clicks inside a popup fall through (menu item activation).
   if (evType == 1) {
+    const auto screenPoint = ref + widget->WidgetToScreenOffset();
     if (nsXULPopupManager* pm = nsXULPopupManager::GetInstance()) {
       nsTArray<nsMenuPopupFrame*> popups;
       pm->GetVisiblePopups(popups);
@@ -28,7 +32,7 @@ void do_mouse(int evType, int x, int y, int button, int clickCount,
         for (auto* pf : popups) {
           if (!pf) continue;
           LayoutDeviceIntRect b = pf->CalcWidgetBounds();
-          if (x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height) {
+          if (b.Contains(screenPoint)) {
             inside = true;
             break;
           }
@@ -43,8 +47,6 @@ void do_mouse(int evType, int x, int y, int button, int clickCount,
     }
   }
 
-  LayoutDeviceIntPoint ref =
-      nsContentUtils::ToWidgetPoint(CSSPoint(x, y), offset, pc);
   // evType: 0=mousemove 1=mousedown 2=mouseup 3=contextmenu. A synthesized right
   // mousedown/up doesn't generate eContextMenu in this headless build, so the JS
   // side sends an explicit contextmenu event (button 2) to open context menus.

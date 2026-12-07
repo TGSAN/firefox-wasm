@@ -47,7 +47,13 @@ ln -sf libxul.stripped.so "$BUILD/libxul.o"
 bash "$HERE/stage-gre-min.sh" || exit 1
 
 # 3. compile + link
+APP_VERSION=$(cat "$ROOT/firefox/browser/config/version.txt") || exit 1
+if [[ ! "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+)+([a-z]+[0-9]+)?$ ]]; then
+  echo "Invalid Firefox application version: $APP_VERSION" >&2
+  exit 1
+fi
 CXXFLAGS=(
+  "-DGECKO_APP_VERSION=\"$APP_VERSION\""
   -std=gnu++20 -fno-exceptions -fno-rtti -fno-sized-deallocation -fno-aligned-new
   -DMOZILLA_INTERNAL_API -DMOZ_HAS_MOZGLUE -DNDEBUG=1
   -isystem "$INC" -isystem "$INC/nspr" -isystem "$ROOT/firefox/nsprpub/pr/include"
@@ -172,6 +178,9 @@ fi
 # shaders). Idempotent; errors if the emscripten call site moved.
 echo ">> patching gecko.js (WebRender shader hoist for host WebGL)"
 node "$HERE/patch-gecko-shaderfix.mjs" "$OUT" || { echo "!! gecko.js shader patch failed"; exit 1; }
+
+# A pthread can start before its view reflects another thread's heap growth.
+node "$HERE/patch-pthread-stack.mjs" "$OUT" || exit 1
 
 # Compress shipped assets for the loader (src/index.ts reads gecko-assets.json and
 # decodes the .zst with zstddec via emscripten getPreloadedPackage/instantiateWasm).

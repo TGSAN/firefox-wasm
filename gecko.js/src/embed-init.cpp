@@ -251,9 +251,8 @@ extern "C" EMSCRIPTEN_KEEPALIVE int xul_init(const char* greDir) {
     // match); platformVersion/platformBuildID come from gToolkitVersion/BuildID
     // (compile-time) once the interface is exposed. Set after NS_InitXPCOM so init
     // itself is unaffected; appinfo consumers (AddonManager, front-end) run later.
-    // Keep in sync with browser/config/version.txt (GRE_MILESTONE / the build's
-    // app version); MOZ_APP_VERSION isn't a C macro in this embedder's compile.
-    static const char* const kAppVersion = "153.0a1";
+    // Supplied by build-lib.sh from the same Gecko checkout as libxul.
+    static const char* const kAppVersion = GECKO_APP_VERSION;
     static const mozilla::StaticXREAppData kStaticAppData = {
         .vendor = "Mozilla",
         .name = "Firefox",
@@ -318,8 +317,8 @@ extern "C" EMSCRIPTEN_KEEPALIVE int xul_init(const char* greDir) {
       mozilla::Preferences::SetBool("browser.tabs.remote.force-enable", false);
       // WebExtensions also have no separate process here -> run them in-process.
       mozilla::Preferences::SetBool("extensions.webextensions.remote", false);
-      // Don't reject add-ons whose strict_max_version is below our app version
-      // (153.0a1). AddonManager defaults gCheckCompatibility=true and reads
+      // Preserve the existing Nightly compatibility preference.
+      // AddonManager defaults gCheckCompatibility=true and reads
       // extensions.checkCompatibility.nightly (our build is a1 -> NIGHTLY_BUILD);
       // real Nightly sets this false in its default prefs so add-ons aren't blocked
       // by maxVersion, but we don't ship those, so installs failed with
@@ -413,6 +412,28 @@ extern "C" EMSCRIPTEN_KEEPALIVE int xul_init(const char* greDir) {
       mozilla::Preferences::SetInt("ui.systemUsesDarkTheme", atoi(d) ? 1 : 0);
       printf("xul_init: ui.systemUsesDarkTheme=%d (from host prefers-color-scheme)\n",
              atoi(d) ? 1 : 0);
+    }
+
+    // Supply desktop-like defaults for the headless widget. Embedders and user
+    // profiles can still override these, and content scrollbar-color takes precedence.
+    const auto defaults = mozilla::PrefValueKind::Default;
+    mozilla::Preferences::SetInt("widget.non-native-theme.scrollbar.style", 5, defaults);
+    mozilla::Preferences::SetInt("widget.non-native-theme.scrollbar.size.override", 17, defaults);
+    mozilla::Preferences::SetInt("ui.useOverlayScrollbars", 1, defaults);
+    mozilla::Preferences::SetInt("ui.scrollArrowStyle", 0x1001, defaults);
+    mozilla::Preferences::SetInt("ui.scrollButtonLeftMouseButtonAction", 0, defaults);
+    mozilla::Preferences::SetInt("ui.scrollbarFadeBeginDelay", 1000, defaults);
+    mozilla::Preferences::SetInt("ui.scrollbarFadeDuration", 400, defaults);
+    mozilla::Preferences::SetInt("ui.scrollbarDisplayOnMouseMove", 1, defaults);
+    mozilla::Preferences::SetInt("ui.allowOverlayScrollbarsOverlap", 1, defaults);
+    const struct { const char* pref; const char* color; } scrollbarColors[] = {
+      {"ui.themedScrollbar", "#f0f0f0"}, {"ui.themedScrollbar.dark", "#252525"},
+      {"ui.themedScrollbarThumb", "#858585"}, {"ui.themedScrollbarThumb.dark", "#9a9a9a"},
+      {"ui.themedScrollbarThumbHover", "#707070"}, {"ui.themedScrollbarThumbHover.dark", "#b4b4b4"},
+      {"ui.themedScrollbarThumbActive", "#595959"}, {"ui.themedScrollbarThumbActive.dark", "#cecece"},
+    };
+    for (const auto& color : scrollbarColors) {
+      mozilla::Preferences::SetCString(color.pref, nsDependentCString(color.color), defaults);
     }
 
     // GPU compositing (GECKO_GPU=1 / index.html?gpu=1): force in-process hardware

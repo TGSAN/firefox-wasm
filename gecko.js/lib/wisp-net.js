@@ -71,7 +71,10 @@ mergeInto(LibraryManager.library, {
         var p = conn.pending; conn.pending = [];
         for (var j = 0; j < p.length; j++) { try { p[j](errno || 111 /* ECONNREFUSED */); } catch (e) {} }
       };
-      client.onclose = function () { teardown(0); };
+      client.onclose = function () {
+        if (WISP.conn === conn) WISP.conn = null;
+        teardown(0);
+      };
       client.onerror = function () { teardown(111 /* ECONNREFUSED */); };
       WISP.conn = conn;
       return conn;

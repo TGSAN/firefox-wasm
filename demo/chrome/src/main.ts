@@ -503,15 +503,22 @@ async function start(): Promise<void> {
     // Keep the engine sized to the viewport. The window may have changed during the
     // (slow) boot, so correct once now, then track resizes with a ~200ms debounce
     // (resize reflows + recomposites the whole chrome, so coalesce bursts).
-    await gecko.resize(window.innerWidth, window.innerHeight);
+    const resize = () => gecko.setViewport(window.innerWidth, window.innerHeight, window.devicePixelRatio);
+    await resize();
     let resizeTimer: ReturnType<typeof setTimeout> | undefined;
-    window.addEventListener("resize", () => {
+    const queueResize = () => {
       clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(
-        () => gecko.resize(window.innerWidth, window.innerHeight),
-        200,
-      );
-    });
+      resizeTimer = setTimeout(() => void resize().catch(fail), 200);
+    };
+    window.addEventListener("resize", queueResize);
+    const watchDpr = () => {
+      const mode = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      mode.addEventListener("change", () => {
+        queueResize();
+        watchDpr();
+      }, { once: true });
+    };
+    watchDpr();
   } catch (e) {
     fail(e);
   }

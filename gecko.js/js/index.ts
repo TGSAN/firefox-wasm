@@ -12,6 +12,7 @@
 // *.worker.js; pthread workers spawn from the main module via mainScriptUrlOrBlob.
 import geckoSource from '../wasm/gecko.js?source';
 import { ZSTDDecoder } from 'zstddec';
+export { ZSTDDecoder };
 // gecko.data is baked into this bundle, zstd-compressed (decoded at load with
 // zstddec), so consumers serve only the wasm. gecko-assets.json (also inlined) says
 // whether the wasm is compressed (RELEASE builds) and its uncompressed size.
@@ -207,6 +208,9 @@ export class Gecko {
   private popupDst32: Uint32Array | null = null;
   private popupShown = false;
   private detach: Array<() => void> = [];
+  private display?: { width: number; height: number };
+  private viewportUpdate = Promise.resolve();
+  private appliedRatio?: number;
 
   constructor(opts: GeckoOptions) {
     this.opts = opts;
@@ -394,7 +398,29 @@ export class Gecko {
       this.blitImg = null;
       this.blitDst32 = null;
     }
+    if (this.display && !this.gpu) this.syncDisplaySize();
     await this.run({ op: OP_PAINT });
+  }
+
+  /** Size in CSS pixels. GPU renders at host DPR; software keeps a 1x backing store. */
+  setViewport(width: number, height: number, dpr: number): Promise<void> {
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0)
+      return Promise.resolve();
+    const update = this.viewportUpdate.catch(() => {}).then(() => this.applyViewport(width, height, dpr));
+    this.viewportUpdate = update;
+    return update;
+  }
+
+  private async applyViewport(width: number, height: number, dpr: number): Promise<void> {
+    const ratio = this.gpu && Number.isFinite(dpr) ? Math.min(3, Math.max(0.25, dpr)) : 1;
+    if (this.display?.width === width && this.display.height === height && this.appliedRatio === ratio) return;
+    if (this.appliedRatio !== ratio) {
+      const value = JSON.stringify(String(ratio));
+      await this.evalChrome(`Services.prefs.setCharPref("layout.css.devPixelsPerPx",${value}),"ok"`);
+      this.appliedRatio = ratio;
+    }
+    this.display = { width, height };
+    await this.resize(width * ratio, height * ratio);
   }
 
   /** Evaluate JS in the chrome context; returns the stringified result. */
@@ -638,16 +664,35 @@ export class Gecko {
     }
     c.style.width = this.W + 'px';
     c.style.height = this.H + 'px';
-    const el = document.getElementById('popup-overlay') as HTMLCanvasElement | null;
+    const el = wrap?.querySelector<HTMLCanvasElement>('#popup-overlay');
     if (el) {
       el.width = this.W;
       el.height = this.H;
       el.style.width = this.W + 'px';
       el.style.height = this.H + 'px';
     }
+    this.syncDisplaySize();
     // Resizing the overlay canvas clears it; force a fresh popup paint next frame.
     this.popupImg = null;
     this.popupShown = false;
+  }
+
+  private syncDisplaySize(): void {
+    if (!this.display) return;
+    const { width, height } = this.display;
+    const c = this.canvas;
+    c.style.width = width + 'px';
+    c.style.height = height + 'px';
+    if (!this.gpu) return;
+    const wrap = c.parentElement;
+    if (wrap?.dataset.libxulGlwrap !== '1') return;
+    wrap.style.width = c.style.width;
+    wrap.style.height = c.style.height;
+    const overlay = wrap.querySelector<HTMLElement>('#popup-overlay');
+    if (overlay) {
+      overlay.style.width = c.style.width;
+      overlay.style.height = c.style.height;
+    }
   }
 
   private mods(e: MouseEvent | KeyboardEvent | WheelEvent): number {
@@ -657,9 +702,12 @@ export class Gecko {
 
   private xy(e: MouseEvent | WheelEvent): { x: number; y: number } {
     const r = this.canvas.getBoundingClientRect();
+    // DOM events use the displayed box; Gecko expects logical CSS pixels.
+    const scaleX = this.display && r.width ? this.display.width / r.width : 1;
+    const scaleY = this.display && r.height ? this.display.height / r.height : 1;
     return {
-      x: Math.round((e.clientX - r.left) * (this.W / r.width)),
-      y: Math.round((e.clientY - r.top) * (this.H / r.height)),
+      x: Math.round((e.clientX - r.left) * scaleX),
+      y: Math.round((e.clientY - r.top) * scaleY),
     };
   }
 
@@ -669,6 +717,25 @@ export class Gecko {
       c.addEventListener(t, h as EventListener);
       this.detach.push(() => c.removeEventListener(t, h as EventListener));
     };
+    let drag: PointerEvent | undefined;
+    const forgetDrag = () => {
+      if (!drag) return;
+      const event = drag;
+      drag = undefined;
+      if (c.hasPointerCapture(event.pointerId)) c.releasePointerCapture(event.pointerId);
+      const { x, y } = this.xy(event);
+      this.run({ op: OP_MOUSE, evType: 2, x, y, button: 0, buttons: event.buttons & ~1, modifiers: this.mods(event) });
+    };
+    on('pointerdown', (e) => {
+      if (e.isTrusted && e.pointerType === 'mouse' && e.button === 0) {
+        c.setPointerCapture(e.pointerId);
+        drag = e;
+      }
+    });
+    on('pointermove', (e) => { if (e.pointerId === drag?.pointerId) drag = e; });
+    on('pointercancel', (e) => { if (e.pointerId === drag?.pointerId) forgetDrag(); });
+    on('lostpointercapture', (e) => { if (e.pointerId === drag?.pointerId) forgetDrag(); });
+    on('mouseup', (e) => { if (e.button === 0) drag = undefined; });
     on('mousemove', (e) => { const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 0, x: p.x, y: p.y, buttons: e.buttons, modifiers: this.mods(e) }); });
     on('mousedown', (e) => { c.focus(); const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 1, x: p.x, y: p.y, button: e.button, buttons: e.buttons, clickCount: e.detail, modifiers: this.mods(e) }); });
     on('mouseup', (e) => { const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 2, x: p.x, y: p.y, button: e.button, buttons: e.buttons, clickCount: e.detail, modifiers: this.mods(e) }); });
@@ -676,7 +743,14 @@ export class Gecko {
     // mousedown/up alone doesn't generate eContextMenu in the headless build, so
     // without this no context menu ever opens (embed-xul.cpp do_mouse).
     on('contextmenu', (e) => { e.preventDefault(); const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 3, x: p.x, y: p.y, button: 2, buttons: e.buttons, modifiers: this.mods(e) }); });
-    on('wheel', (e) => { const p = this.xy(e); this.run({ op: OP_WHEEL, x: p.x, y: p.y, deltaX: e.deltaX, deltaY: e.deltaY, modifiers: this.mods(e) }); e.preventDefault(); });
+    on('wheel', (e) => {
+      const p = this.xy(e);
+      const mode = e.deltaMode;
+      const factorX = mode === 1 ? 16 : mode === 2 ? c.clientWidth : 1;
+      const factorY = mode === 1 ? 16 : mode === 2 ? c.clientHeight : 1;
+      this.run({ op: OP_WHEEL, x: p.x, y: p.y, deltaX: e.deltaX * factorX, deltaY: e.deltaY * factorY, modifiers: this.mods(e) });
+      e.preventDefault();
+    });
     // Printable keys carry their char code (matches the original embed-xul loader).
     // The engine doesn't insert text for Ctrl/Meta combos anyway (the editor's
     // IsInputtingText() is false when a command modifier is held), and sending the
@@ -710,7 +784,8 @@ export class Gecko {
   // so the engine's native cmd_paste reads the just-written text.
   private async pasteThenKey(key: Cmd): Promise<void> {
     try {
-      const text = navigator.clipboard?.readText ? await navigator.clipboard.readText() : '';
+      const clipboard = this.canvas.ownerDocument.defaultView?.navigator.clipboard;
+      const text = await clipboard?.readText();
       if (text) await this.run({ op: OP_CLIP_SET, url: text });
     } catch (e) {
       (this.opts.printErr ?? ((s: string) => console.warn(s)))(
