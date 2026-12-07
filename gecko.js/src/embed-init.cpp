@@ -317,13 +317,6 @@ extern "C" EMSCRIPTEN_KEEPALIVE int xul_init(const char* greDir) {
       mozilla::Preferences::SetBool("browser.tabs.remote.force-enable", false);
       // WebExtensions also have no separate process here -> run them in-process.
       mozilla::Preferences::SetBool("extensions.webextensions.remote", false);
-      // Preserve the existing Nightly compatibility preference.
-      // AddonManager defaults gCheckCompatibility=true and reads
-      // extensions.checkCompatibility.nightly (our build is a1 -> NIGHTLY_BUILD);
-      // real Nightly sets this false in its default prefs so add-ons aren't blocked
-      // by maxVersion, but we don't ship those, so installs failed with
-      // addon-install-error-incompatible. Must be set BEFORE addons-startup below.
-      mozilla::Preferences::SetBool("extensions.checkCompatibility.nightly", false);
       // Don't require signed add-ons. We also skip the signature *verification* step
       // (XPIInstall shouldVerifySignedState) because the async NSS verifier
       // (openSignedAppFileAsync) never completes in this wasm build -> install hangs

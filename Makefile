@@ -65,6 +65,7 @@ export MOZ_BUILD_DATE := $(shell date +%Y%m%d%H%M%S)
 # engine build is needed.
 OBJDIR := $(ROOT)/obj-full-emscripten$(if $(RELEASE),-release)
 LIBXUL := $(OBJDIR)/dist/bin/libxul.so
+ENGINE_REVISION := $(OBJDIR)/.firefox-revision
 
 # The files we treat as "configuration": editing one of these should force a
 # reconfigure, anything else should not. `mach build` decides on its own whether
@@ -77,7 +78,7 @@ LIBXUL := $(OBJDIR)/dist/bin/libxul.so
 CONFIGURE_INPUTS := $(MOZCONFIG) $(EM_CONFIG)
 
 .PHONY: all release firefox vendor configure build web run clean distclean \
-        libxul embed-demo chrome-demo chrome-assets emsdk
+        libxul embed-demo chrome-demo chrome-assets emsdk check-engine-revision
 
 all: libxul
 
@@ -101,10 +102,11 @@ release:
 	$(MAKE) all RELEASE=1
 
 # Pinned shallow clone. GitHub serves arbitrary reachable SHAs, so we fetch the
-# exact commit at depth 1 (no submodule, no full history). The firefox/.git guard
-# makes this a no-op once the checkout exists; to move the pin, bump FIREFOX_REF
-# and `rm -rf firefox` (or `make distclean`).
+# exact commit at depth 1 (no submodule, no full history). Existing source
+# checkouts are not changed automatically when the pin moves.
 firefox: firefox/.git
+	@test "$$(git -C firefox rev-parse HEAD)" = "$(FIREFOX_REF)" || { \
+	  echo "firefox/ is not at $(FIREFOX_REF); use a fresh checkout or update it explicitly." >&2; exit 1; }
 firefox/.git:
 	git init -q firefox
 	git -C firefox remote add origin $(FIREFOX_URL) 2>/dev/null || true
@@ -115,7 +117,13 @@ firefox/.git:
 vendor: firefox
 	python3 vendor-std-deps.py
 
-build: firefox vendor $(EMSDK_STAMP)
+check-engine-revision:
+	@if { [ -e "$(LIBXUL)" ] || [ -f "$(ENGINE_REVISION)" ]; } && \
+	  [ "$$(cat "$(ENGINE_REVISION)" 2>/dev/null)" != "$(FIREFOX_REF)" ]; then \
+	  echo "$(OBJDIR) has unverified or mismatched engine artifacts; move it aside and rebuild." >&2; exit 1; \
+	fi
+
+build: check-engine-revision vendor $(EMSDK_STAMP)
 	@# Keep mach from reconfiguring on unrelated mtime changes: if none of our
 	@# CONFIGURE_INPUTS are newer than config.status, touch it so it stays newer
 	@# than everything in config_status_deps.in (mach then skips configure). If a
@@ -138,6 +146,7 @@ build: firefox vendor $(EMSDK_STAMP)
 	cd firefox && ./mach build || true
 	bash gecko.js/relink-engine-r.sh
 	cd firefox && ./mach build
+	printf '%s\n' "$(FIREFOX_REF)" > "$(ENGINE_REVISION)"
 
 # Force a reconfigure. Needed when you change something configure inspects that
 # isn't in CONFIGURE_INPUTS (e.g. after re-checking out firefox/): `build` above
@@ -156,7 +165,7 @@ run: embed-demo
 # Build the gecko.js package (the default `all` target): the engine artifacts
 # (build/build-lib.sh stages a MINIMAL gre-stage -> gecko.{js,wasm,data,worker.js})
 # + the rspack ESM bundle. Builds the engine (libxul.so) first if there isn't one.
-libxul: $(EMSDK_STAMP)
+libxul: firefox check-engine-revision $(EMSDK_STAMP)
 	@test -e "$(LIBXUL)" || $(MAKE) build
 	pnpm install
 	pnpm --filter gecko.js run build

@@ -402,7 +402,7 @@ export class Gecko {
     await this.run({ op: OP_PAINT });
   }
 
-  /** Size in CSS pixels. GPU renders at host DPR; software keeps a 1x backing store. */
+  /** Size in CSS pixels. Call after loading a document with access to Gecko preferences. */
   setViewport(width: number, height: number, dpr: number): Promise<void> {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0)
       return Promise.resolve();
@@ -416,7 +416,9 @@ export class Gecko {
     if (this.display?.width === width && this.display.height === height && this.appliedRatio === ratio) return;
     if (this.appliedRatio !== ratio) {
       const value = JSON.stringify(String(ratio));
-      await this.evalChrome(`Services.prefs.setCharPref("layout.css.devPixelsPerPx",${value}),"ok"`);
+      if (!this.mod) throw new Error('Call init() and load() before setViewport()');
+      const result = await this.evalChrome(`Services.prefs.setCharPref("layout.css.devPixelsPerPx",${value}),"ok"`);
+      if (result !== 'ok') throw new Error(`Could not set viewport DPR; load a privileged Gecko document first${result ? `: ${result}` : ''}`);
       this.appliedRatio = ratio;
     }
     this.display = { width, height };
@@ -702,9 +704,9 @@ export class Gecko {
 
   private xy(e: MouseEvent | WheelEvent): { x: number; y: number } {
     const r = this.canvas.getBoundingClientRect();
-    // DOM events use the displayed box; Gecko expects logical CSS pixels.
-    const scaleX = this.display && r.width ? this.display.width / r.width : 1;
-    const scaleY = this.display && r.height ? this.display.height / r.height : 1;
+    // Preserve legacy backing-store coordinates until setViewport opts into CSS pixels.
+    const scaleX = r.width ? (this.display?.width ?? this.W) / r.width : 1;
+    const scaleY = r.height ? (this.display?.height ?? this.H) / r.height : 1;
     return {
       x: Math.round((e.clientX - r.left) * scaleX),
       y: Math.round((e.clientY - r.top) * scaleY),
