@@ -75,7 +75,7 @@ static void RefreshScreen(int width, int height) {
   nsTArray<RefPtr<Screen>> screens;
   screens.AppendElement(MakeRefPtr<Screen>(
       r, r, 24, 24, 0, DesktopToLayoutDeviceScale(), CSSToLayoutDeviceScale(),
-      96.0f, Screen::IsPseudoDisplay::No, Screen::IsHDR::No));
+      96.0f, Screen::IsPseudoDisplay::No, Screen::IsHDR::No, 80.0f, 1000.0f));
   ScreenManager::Refresh(std::move(screens));
 }
 
