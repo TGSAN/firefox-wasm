@@ -14,7 +14,7 @@ void do_mouse(int evType, int x, int y, int button, int clickCount,
   nsIWidget* widget = nsContentUtils::GetWidget(ps, &offset);
   if (!widget || !pc) return;
 
-  const LayoutDeviceIntPoint ref =
+  LayoutDeviceIntPoint ref =
       nsContentUtils::ToWidgetPoint(CSSPoint(x, y), offset, pc);
 
   // Outside-click rollup: native widgets roll popups up when you click off them
