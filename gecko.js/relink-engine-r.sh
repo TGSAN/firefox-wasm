@@ -10,7 +10,7 @@
 #
 # We re-derive each lib's link command from the RecursiveMake backend (so it tracks
 # any flag changes), then transform `-shared` -> `-r`, drop the ELF-only flags
-# (-Wl,-z,*, --version-script), and for libxul drop the dependent .so inputs (NSS /
+# (-Wl,-z,*, --version-script, and esr153 --gc-sections which wasm-ld rejects with -r), and for libxul drop the dependent .so inputs (NSS /
 # codecs / freebl / lgpllibs / sqlite / ffvpx) -- those are resolved at the embedder's
 # final link, exactly as the static-link model expects.
 #
@@ -41,7 +41,7 @@ relink() {  # $1=make-subdir  $2=libname  $3=drop-dependent-so-inputs(0/1)
   [ -n "$bak" ] && mv -f "$bak" "$so"
   [ -n "$cmd" ] || { echo "!! relink-engine-r: could not derive link recipe for $lib"; return 1; }
   cmd=$(printf '%s' "$cmd" \
-        | sed -e 's/ -shared / -r /' -e 's/-Wl,-z,[a-z]*//g' -e 's#-Wl,--version-script,[^ ]*##')
+        | sed -e 's/ -shared / -r /' -e 's/-Wl,-z,[a-z]*//g' -e 's#-Wl,--version-script,[^ ]*##' -e 's#-Wl,--gc-sections##g')
   if [ "$dropso" = 1 ]; then
     cmd=$(printf '%s' "$cmd" \
           | sed -E 's#[^ ]*/dist/bin/lib(nss3|gkcodecs|lgpllibs|freebl3|mozsqlite3|mozavcodec|mozavutil|smime3|ssl3|nssutil3)\.so##g')
