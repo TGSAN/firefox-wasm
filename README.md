@@ -18,5 +18,15 @@ rustup target add wasm32-unknown-emscripten
 make web
 ```
 
+The ESR 153 build requires the Gecko revision pinned in `Makefile`. If that
+revision is available only locally, supply `FIREFOX_URL=file:///path/to/gecko`
+when fetching into a fresh checkout (`make firefox`). An existing `firefox/`
+checkout is reused; check its revision before building.
+
+For high-DPI embedding, call `gecko.setViewport(cssWidth, cssHeight, dpr)`
+after `init()` and on size or DPR changes. The GPU path uses a device-pixel
+backing store; the software compositor keeps a 1× backing store. The existing
+`resize(width, height)` method remains a backing-store resize.
+
 # JIT
 This project contains an attempt at a JS->WASM JIT. It is currently not usable on many websites. It can be toggled with the environment variable `GECKO_NOWASMJIT=1`
