@@ -51,33 +51,49 @@ mergeInto(LibraryManager.library, {
       if (!Ctor) { err('[wisp] Module.WispClientConnection unset; networking disabled'); return null; }
       // wisp-js requires the endpoint to end with a trailing slash; be lenient.
       if (url[url.length - 1] !== '/') url += '/';
-      var conn = { client: null, ready: false, pending: [], streams: {} };
+      var conn = { client: null, ready: false, dead: false, timer: null, pending: [], streams: {} };
       var client = new Ctor(url);
       conn.client = client;
+      // Every failure path (ws error, ws close, handshake timeout, send failure)
+      // funnels into WISP.invalidate. First call wins; later callbacks from the old
+      // client are ignored (conn.dead), so they can't touch a newer connection.
       client.onopen = function () {
+        if (conn.dead) return;
+        if (conn.timer) { clearTimeout(conn.timer); conn.timer = null; }
         conn.ready = true;
         var p = conn.pending; conn.pending = [];
         for (var i = 0; i < p.length; i++) { try { p[i](); } catch (e) {} }
       };
-      // Connection-level teardown: EOF every live stream and fail queued connects.
-      var teardown = function (errno) {
-        conn.ready = false;
-        var ids = Object.keys(conn.streams);
-        for (var i = 0; i < ids.length; i++) {
-          var id = ids[i] >>> 0;
-          try { errno ? _wisp_set_error(id, errno) : _wisp_set_eof(id); } catch (e) {}
-        }
-        conn.streams = {};
-        var p = conn.pending; conn.pending = [];
-        for (var j = 0; j < p.length; j++) { try { p[j](errno || 111 /* ECONNREFUSED */); } catch (e) {} }
-      };
-      client.onclose = function () {
-        if (WISP.conn === conn) WISP.conn = null;
-        teardown(0);
-      };
-      client.onerror = function () { teardown(111 /* ECONNREFUSED */); };
+      client.onclose = function () { WISP.invalidate(conn, 0); };
+      client.onerror = function () { WISP.invalidate(conn, 111 /* ECONNREFUSED */); };
+      var ms = (typeof Module !== 'undefined' && Module.wispHandshakeTimeoutMs) || 15000;
+      conn.timer = setTimeout(function () {
+        conn.timer = null;
+        if (!conn.ready) WISP.invalidate(conn, 110 /* ETIMEDOUT */);
+      }, ms);
       WISP.conn = conn;
       return conn;
+    },
+    // Retire a connection: detach it so the next request builds a fresh one, clear
+    // the handshake timer, EOF/error live streams and fail queued connects exactly
+    // once, and close the old socket (wisp-js close() only calls ws.close()).
+    invalidate: function (conn, errno) {
+      if (conn.dead) return;
+      conn.dead = true;
+      if (conn.timer) { clearTimeout(conn.timer); conn.timer = null; }
+      if (WISP.conn === conn) WISP.conn = null;
+      conn.ready = false;
+      var ids = Object.keys(conn.streams);
+      conn.streams = {};
+      for (var i = 0; i < ids.length; i++) {
+        var id = ids[i] >>> 0;
+        try { errno ? _wisp_set_error(id, errno) : _wisp_set_eof(id); } catch (e) {}
+      }
+      var p = conn.pending; conn.pending = [];
+      for (var j = 0; j < p.length; j++) { try { p[j](errno || 111 /* ECONNREFUSED */); } catch (e) {} }
+      var c = conn.client;
+      c.onopen = c.onclose = c.onerror = function () {};
+      try { c.close(); } catch (e) {}
     },
     doConnect: function (id, ipBe, port) {
       var conn = WISP.ensureConn();
@@ -93,9 +109,15 @@ mergeInto(LibraryManager.library, {
         if (failed) { try { _wisp_set_error(id, failed); } catch (e) {} return; }
         var stream;
         try { stream = conn.client.create_stream(host, port & 0xffff); }
-        catch (e) { err('[wisp] create_stream failed: ' + e); try { _wisp_set_error(id, 111); } catch (e2) {} return; }
+        catch (e) {
+          err('[wisp] create_stream failed: ' + e);
+          try { _wisp_set_error(id, 111); } catch (e2) {}
+          WISP.invalidate(conn, 111); // socket is unusable (ws.send threw)
+          return;
+        }
         conn.streams[id] = stream;
         stream.onmessage = function (bytes) {
+          if (conn.streams[id] !== stream) return; // stale stream
           var u8 = (bytes instanceof Uint8Array) ? bytes : new Uint8Array(bytes);
           var n = u8.length;
           if (n > 0) {
@@ -108,7 +130,7 @@ mergeInto(LibraryManager.library, {
         };
         // wisp-js calls onclose(reason) when the server sends CLOSE for this stream.
         stream.onclose = function () {
-          if (conn.streams[id]) { delete conn.streams[id]; try { _wisp_set_eof(id); } catch (e) {} }
+          if (conn.streams[id] === stream) { delete conn.streams[id]; try { _wisp_set_eof(id); } catch (e) {} }
         };
         // WISP TCP doesn't ack connects; treat the stream as connected once CONNECT
         // is sent (matches the old shim's optimistic OPEN). Necko's poll then sees
@@ -125,7 +147,8 @@ mergeInto(LibraryManager.library, {
       // Copy out of the heap: wisp-js may buffer the reference (per-stream flow
       // control) and send it after this sync-proxied call returns, by which point
       // the heap view is no longer valid.
-      stream.send(HEAPU8.slice(ptr, ptr + len));
+      try { stream.send(HEAPU8.slice(ptr, ptr + len)); }
+      catch (e) { err('[wisp] send failed: ' + e); WISP.invalidate(conn, 32 /* EPIPE */); }
     },
     doClose: function (id) {
       var conn = WISP.conn;
