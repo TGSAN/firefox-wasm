@@ -24,11 +24,14 @@ when fetching into a fresh checkout (`make firefox`). An existing `firefox/`
 checkout must match the pin. When upgrading, move any old or unmarked engine
 object directory aside before building; the build does not delete it.
 
-For high-DPI embedding, call `gecko.setViewport(cssWidth, cssHeight, dpr)`
-after `init()` and loading a privileged Gecko document (for example,
-`chrome://browser/content/browser.xhtml`), and on size or DPR changes. The GPU
-path uses a device-pixel backing store; the software compositor keeps a 1× backing
-store. The existing `resize(width, height)` remains a backing-store resize.
+For high-DPI embedding, pass `{ width: cssWidth, height: cssHeight, dpr }` to
+`new Gecko(...)` so the first frame uses the host's device pixel ratio. After
+`init()`, call `gecko.setViewport(cssWidth, cssHeight, dpr)` when the viewport
+or its display scale changes. Use the DPR of the window showing the canvas.
+The engine sizes its backing store and maps pointer positions internally; do
+not scale the canvas or write `layout.css.devPixelsPerPx` in the host. Omitting
+`dpr` preserves the backing-pixel constructor API; `resize(width, height)` is
+still a low-level backing-store resize. Deploy the JS and WASM as a pair.
 
 ESR keeps Gecko's default add-on version compatibility checks; the old
 Nightly-specific compatibility override is not applied.

@@ -90,6 +90,8 @@ export interface GeckoOptions {
   canvas: HTMLCanvasElement;
   width?: number;
   height?: number;
+  /** When supplied, width and height are CSS pixels from the first frame. */
+  dpr?: number;
   /** Extra engine env vars (e.g. MOZ_LOG, GECKO_WASMJIT, GECKO_STYLO_THREADS). */
   env?: Record<string, string>;
   /** WISP websocket endpoint; Necko fetches http(s):// over it. */
@@ -131,7 +133,8 @@ const OP = URLOFF + 8192,
   DX = OP + 40, DY = OP + 44, KEYVAL = OP + 48, CURSOR = KEYVAL + 64;
 
 const OP_LOAD = 0, OP_MOUSE = 1, OP_KEY = 2, OP_WHEEL = 3, OP_PAINT = 4, OP_EVAL = 5;
-const OP_CLIP_SET = 9;
+const OP_CLIP_SET = 9, OP_SET_DPR = 10;
+const viewportRatio = (dpr: number) => Number.isFinite(dpr) ? Math.min(3, Math.max(0.25, dpr)) : 1;
 const MOD_ALT = 0x1, MOD_CTRL = 0x2, MOD_SHIFT = 0x4, MOD_META = 0x8;
 
 // StyleCursorKind index -> CSS cursor keyword (ServoStyleConsts.h order).
@@ -217,6 +220,14 @@ export class Gecko {
     this.canvas = opts.canvas;
     this.W = opts.width ?? this.canvas.width ?? 800;
     this.H = opts.height ?? this.canvas.height ?? 600;
+    if (opts.dpr !== undefined) {
+      if (!Number.isFinite(this.W) || !Number.isFinite(this.H) || this.W <= 0 || this.H <= 0)
+        throw new RangeError('Viewport dimensions must be positive finite CSS sizes');
+      this.display = { width: this.W, height: this.H };
+      this.appliedRatio = viewportRatio(opts.dpr);
+      this.W = Math.max(1, Math.round(this.W * this.appliedRatio));
+      this.H = Math.max(1, Math.round(this.H * this.appliedRatio));
+    }
     this.canvas.width = this.W;
     this.canvas.height = this.H;
     this.gpu = !!this.opts.env?.GECKO_GPU;
@@ -238,6 +249,7 @@ export class Gecko {
   /** Instantiate the engine, mount GRE files, and wait until it is ready. */
   async init(): Promise<void> {
     if (this.gpu) this.setupGpuPresent();
+    else this.syncDisplaySize();
     const print = this.opts.print ?? ((s) => console.log(s));
     const printErr = this.opts.printErr ?? ((s) => console.warn(s));
 
@@ -302,6 +314,7 @@ export class Gecko {
         const hostMatchMedia = (globalThis as { matchMedia?: (q: string) => { matches: boolean } }).matchMedia;
         m.ENV['GECKO_DARK'] = hostMatchMedia && hostMatchMedia('(prefers-color-scheme: dark)').matches ? '1' : '0';
         for (const [k, v] of Object.entries(this.opts.env ?? {})) m.ENV[k] = v;
+        if (this.appliedRatio !== undefined) m.ENV['GECKO_DPR'] = String(this.appliedRatio);
         // The WISP transport (lib/wisp-net.js, a --js-library) reads the endpoint
         // from Module.wispUrl and drives the wisp-js ClientConnection injected here
         // as Module.WispClientConnection; it lazily opens the single connection on
@@ -402,7 +415,7 @@ export class Gecko {
     await this.run({ op: OP_PAINT });
   }
 
-  /** Size in CSS pixels. Call after loading a document with access to Gecko preferences. */
+  /** Size in CSS pixels. Call after init(); no privileged document is required. */
   setViewport(width: number, height: number, dpr: number): Promise<void> {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0)
       return Promise.resolve();
@@ -412,13 +425,13 @@ export class Gecko {
   }
 
   private async applyViewport(width: number, height: number, dpr: number): Promise<void> {
-    const ratio = this.gpu && Number.isFinite(dpr) ? Math.min(3, Math.max(0.25, dpr)) : 1;
-    if (this.display?.width === width && this.display.height === height && this.appliedRatio === ratio) return;
+    if (!this.cmd) throw new Error('Call init() before setViewport()');
+    const ratio = viewportRatio(dpr);
+    if (this.display?.width === width && this.display.height === height && this.appliedRatio === ratio &&
+        this.W === Math.max(1, Math.round(width * ratio)) && this.H === Math.max(1, Math.round(height * ratio))) return;
     if (this.appliedRatio !== ratio) {
-      const value = JSON.stringify(String(ratio));
-      if (!this.mod) throw new Error('Call init() and load() before setViewport()');
-      const result = await this.evalChrome(`Services.prefs.setCharPref("layout.css.devPixelsPerPx",${value}),"ok"`);
-      if (result !== 'ok') throw new Error(`Could not set viewport DPR; load a privileged Gecko document first${result ? `: ${result}` : ''}`);
+      if (await this.run({ op: OP_SET_DPR, url: String(ratio) }) === null)
+        throw new Error('Could not set viewport DPR');
       this.appliedRatio = ratio;
     }
     this.display = { width, height };
@@ -481,7 +494,7 @@ export class Gecko {
     set(KEYCODE, item.keyCode || 0);
     set(CHARCODE, item.charCode || 0);
     set(DX, item.deltaX || 0); set(DY, item.deltaY || 0);
-    if (item.op === OP_LOAD || item.op === OP_EVAL || item.op === OP_CLIP_SET) {
+    if (item.op === OP_LOAD || item.op === OP_EVAL || item.op === OP_CLIP_SET || item.op === OP_SET_DPR) {
       const bytes = this.enc.encode(item.url || '');
       if (bytes.length >= 8190) return null;
       u8().set(bytes, this.cmd + URLOFF); u8()[this.cmd + URLOFF + bytes.length] = 0;
@@ -503,6 +516,7 @@ export class Gecko {
       await new Promise((r) => setTimeout(r, item.op === OP_LOAD ? 20 : 4));
     }
     if (st !== 3) return null;
+    if (item.op === OP_SET_DPR) return 0;
     if (item.op >= 5 && item.op <= 8) {
       const resPtr = i32()[(this.cmd + RES) >> 2], len = i32()[(this.cmd + LEN) >> 2];
       return (resPtr && len)
@@ -683,18 +697,27 @@ export class Gecko {
     if (!this.display) return;
     const { width, height } = this.display;
     const c = this.canvas;
-    c.style.width = width + 'px';
-    c.style.height = height + 'px';
-    if (!this.gpu) return;
+    if (!this.gpu) {
+      c.style.width = width + 'px';
+      c.style.height = height + 'px';
+      return;
+    }
     const wrap = c.parentElement;
     if (wrap?.dataset.libxulGlwrap !== '1') return;
-    wrap.style.width = c.style.width;
-    wrap.style.height = c.style.height;
-    const overlay = wrap.querySelector<HTMLElement>('#popup-overlay');
-    if (overlay) {
-      overlay.style.width = c.style.width;
-      overlay.style.height = c.style.height;
+    // Keep the transferred canvas and popup in device pixels. Scale their common
+    // surface once; the outer box reserves only the logical viewport in layout.
+    let box = wrap.parentElement;
+    if (!box || box.dataset.libxulViewport !== '1') {
+      box = c.ownerDocument.createElement('div');
+      box.dataset.libxulViewport = '1';
+      box.style.overflow = 'hidden';
+      wrap.parentNode!.insertBefore(box, wrap);
+      box.appendChild(wrap);
     }
+    box.style.width = width + 'px';
+    box.style.height = height + 'px';
+    wrap.style.transformOrigin = '0 0';
+    wrap.style.transform = `scale(${width / this.W},${height / this.H})`;
   }
 
   private mods(e: MouseEvent | KeyboardEvent | WheelEvent): number {

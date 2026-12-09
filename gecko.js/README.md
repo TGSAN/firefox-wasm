@@ -31,6 +31,7 @@ trees that a basic embed doesn't need — notably the Firefox front-end (`browse
 | option | meaning |
 | --- | --- |
 | `canvas` | the page `<canvas>` to paint into (software composited) |
+| `dpr` | Optional host device pixel ratio. With it, `width` and `height` are CSS pixels; use `setViewport(width, height, dpr)` after init for later changes. |
 | `env` | extra engine env vars (e.g. `{ GECKO_CHROME: '1' }`) |
 | `fs` | `{ readFile, readdir }` supplying GRE files beyond the baked set (mounted under `/gre`) |
 | `wispUrl` | WISP websocket endpoint; Necko fetches `http(s)://` over it |

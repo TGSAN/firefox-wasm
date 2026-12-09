@@ -31,7 +31,8 @@ static int composite_visible_popups(gfxContext* ctx, mozilla::PresShell* ps,
     if (!pf) continue;
     LayoutDeviceIntRect b = pf->CalcWidgetBounds();
     if (b.width <= 0 || b.height <= 0) {
-      pf->SetSize(nsSize(width * appPerCss, height * appPerCss));
+      pf->SetSize(nsSize(NSToCoordRound(width / g_dpr * appPerCss),
+                         NSToCoordRound(height / g_dpr * appPerCss)));
       ps->FrameNeedsReflow(pf, mozilla::IntrinsicDirty::FrameAncestorsAndDescendants,
                            NS_FRAME_IS_DIRTY);
       sized = true;
@@ -106,14 +107,24 @@ uint8_t* xul_paint(int width, int height) {
     free(buf);
     return nullptr;
   }
+  // width/height are DEVICE px. RenderDocument draws in CSS px (its rect is read as
+  // CSS px, and it scales app units by AppUnitsPerDevPixel/60), so give it the CSS
+  // size and pre-scale the context by the DPR. Popups are painted unscaled below, in
+  // device px at their widget bounds.
   int32_t appPerCss = AppUnitsPerCSSPixel();  // 60
-  nsRect r(0, 0, width * appPerCss, height * appPerCss);
+  float dpr = g_dpr > 0 ? g_dpr : 1.0f;
+  nsRect r(0, 0, NSToCoordRound(width / dpr * appPerCss),
+           NSToCoordRound(height / dpr * appPerCss));
   // DrawCaret: RenderDocument force-hides the text caret by default. We want it
   // visible in focused <input>/<textarea>/contenteditable. (Blinking is disabled
   // via ui.caretBlinkTime=0 in xul_init so a single snapshot never catches the
   // caret in its "off" phase.)
-  ps->RenderDocument(r, RenderDocumentFlags::DrawCaret, NS_RGB(255, 255, 255),
-                     ctx.get());
+  {
+    gfxContextMatrixAutoSaveRestore saveDpr(ctx.get());
+    ctx->SetMatrix(Matrix::Scaling(dpr, dpr));
+    ps->RenderDocument(r, RenderDocumentFlags::DrawCaret, NS_RGB(255, 255, 255),
+                       ctx.get());
+  }
 
   // Composite open popups onto the same buffer (no-op when nothing is open).
   composite_visible_popups(ctx.get(), ps, width, height, appPerCss);

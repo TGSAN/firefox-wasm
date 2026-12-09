@@ -172,6 +172,9 @@ struct XulCmd {
 // ---- shared globals (defined in the file noted; extern everywhere else) ----
 extern XulCmd* g_cmd;                  // embed-xul.cpp
 extern nsCOMPtr<nsIDocShell> g_docShell;  // embed-browser.cpp
+extern float g_dpr;                    // embed-xul.cpp (device px per CSS px)
+void invalidate_size();                // embed-browser.cpp (force EnsureSize re-run)
+bool set_dpr(const char* s);           // embed-xul.cpp (validates, sets pref)
 extern bool g_gpu;                     // embed-xul.cpp (env, set in main)
 extern bool g_mirror;                  // embed-xul.cpp (env, set in main)
 

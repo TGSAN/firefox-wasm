@@ -365,6 +365,7 @@ async function start(): Promise<void> {
   const gecko = new Gecko({
     canvas,
     // Fill the viewport; a debounced window-resize listener keeps it in sync (below).
+    dpr: window.devicePixelRatio,
     width: window.innerWidth,
     height: window.innerHeight,
     // The engine wasm was prefetched into memory at page load (its download is

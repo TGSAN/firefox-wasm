@@ -64,6 +64,20 @@ nsresult GetCurrentProcessMemoryUsage(uint64_t* aResult) {
 XulCmd* g_cmd = nullptr;
 extern "C" EMSCRIPTEN_KEEPALIVE void* xul_cmd_ptr() { return g_cmd; }
 bool g_gpu = false;                  // GPU/WebRender present (set from env in main)
+float g_dpr = 1.0f;
+// Validate a numeric string and apply it as layout.css.devPixelsPerPx (engine main
+// thread). Invalid/out-of-range input is ignored. Forces EnsureSize to re-run so the
+// screen scale / viewport follow.
+bool set_dpr(const char* s) {
+  if (!s || !*s) return false;
+  char* end = nullptr;
+  double v = strtod(s, &end);
+  if (end == s || *end || !(v >= 0.25 && v <= 3.0)) return false;
+  g_dpr = (float)v;
+  mozilla::Preferences::SetFloat("layout.css.devPixelsPerPx", g_dpr);
+  invalidate_size();
+  return true;
+}
 bool g_mirror = false;               // DOM-mirror mode (op 6-8 pull the DOM)
 static char* g_evalResult = nullptr; // op 5-8 string result -> g_cmd->result
 // With -sPROXY_TO_PTHREAD, main() runs on a dedicated pthread (Gecko's "main
@@ -190,6 +204,10 @@ int main() {
         case 9:  // set clipboard text (system-clipboard prime before a native paste)
           ok = set_clipboard_text(g_cmd->url);
           break;
+        case 10:  // set device pixel ratio (url = numeric string)
+          ok = set_dpr(g_cmd->url);
+          PumpEvents();
+          break;
       }
       // Build the result for this op: string ops (5-8) return a UTF-8 buffer; op 9
       // and mirror mode paint nothing; everything else paints a frame (GPU present
@@ -202,7 +220,7 @@ int main() {
         g_cmd->result = buf;
         g_cmd->resultLen = buf ? (uint32_t)strlen((char*)buf) : 0;
         g_cmd->state = ok ? 3 : -1;
-      } else if (g_cmd->op == 9 || g_mirror) {
+      } else if (g_cmd->op == 9 || g_cmd->op == 10 || g_mirror) {
         // op 9 (clipboard set) and DOM-mirror produce no painted frame: Gecko did
         // its work above; we don't blit. (Mirror mode pulls the DOM via op=5.)
         g_cmd->result = nullptr;

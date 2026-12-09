@@ -74,7 +74,7 @@ static void RefreshScreen(int width, int height) {
   LayoutDeviceIntRect r(0, 0, width, height);
   nsTArray<RefPtr<Screen>> screens;
   screens.AppendElement(MakeRefPtr<Screen>(
-      r, r, 24, 24, 0, DesktopToLayoutDeviceScale(), CSSToLayoutDeviceScale(),
+      r, r, 24, 24, 0, DesktopToLayoutDeviceScale(g_dpr), CSSToLayoutDeviceScale(g_dpr),
       96.0f, Screen::IsPseudoDisplay::No, Screen::IsHDR::No, 80.0f, 1000.0f));
   ScreenManager::Refresh(std::move(screens));
 }
@@ -82,6 +82,8 @@ static void RefreshScreen(int width, int height) {
 // Resize the browser window/content to width x height (device px). For the chrome
 // build the AppWindow is the thing to resize (it carries the widget + chrome doc);
 // for the windowless content build it's the docshell's base window.
+void invalidate_size() { g_lastW = -1; }
+
 void EnsureSize(int width, int height) {
   using namespace mozilla;
   if (!g_docShell) return;

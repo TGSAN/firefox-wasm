@@ -401,6 +401,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE int xul_init(const char* greDir) {
     // chrome theme and content prefers-color-scheme track the host. Unset => the
     // native headless default (light). (Initial detection only; a host scheme flip
     // mid-session would need the loader to re-push the pref.)
+    if (const char* dpr = getenv("GECKO_DPR")) set_dpr(dpr);
     if (const char* d = getenv("GECKO_DARK")) {
       mozilla::Preferences::SetInt("ui.systemUsesDarkTheme", atoi(d) ? 1 : 0);
       printf("xul_init: ui.systemUsesDarkTheme=%d (from host prefers-color-scheme)\n",
