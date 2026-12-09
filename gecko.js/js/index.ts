@@ -624,6 +624,7 @@ export class Gecko {
       const interval = this.popupShown ? 0 : IDLE_POLL_MS;
       if (now - lastPull >= interval) {
         lastPull = now;
+        if (!this.popupShown) this.alignGpuLayers();
         await this.run({ op: OP_PAINT });
       }
       if (this.mod) requestAnimationFrame(tick);
@@ -669,55 +670,46 @@ export class Gecko {
     this.syncGpuSize();
   }
 
-  // Set every surface to the real pixel size (no CSS down/upscaling): the wrapper box,
-  // the #screen box, and the popup overlay's backing AND css all equal W*H.
   private syncGpuSize(): void {
     const c = this.canvas;
     const wrap = c.parentElement;
-    if (wrap && wrap.dataset.libxulGlwrap === '1') {
-      wrap.style.width = this.W + 'px';
-      wrap.style.height = this.H + 'px';
+    if (wrap?.dataset.libxulGlwrap !== '1') return;
+    const overlay = this.popupCtx?.canvas;
+    const ratio = this.appliedRatio ?? 1;
+    wrap.style.width = (this.display?.width ?? this.W) + 'px';
+    wrap.style.height = (this.display?.height ?? this.H) + 'px';
+    // Both canvases share one layout origin. Size their CSS boxes from the
+    // integral backing store, not vice versa, so neither layer needs a transform.
+    for (const layer of [c, overlay]) {
+      if (!layer) continue;
+      layer.style.width = this.W / ratio + 'px';
+      layer.style.height = this.H / ratio + 'px';
     }
-    c.style.width = this.W + 'px';
-    c.style.height = this.H + 'px';
-    const el = wrap?.querySelector<HTMLCanvasElement>('#popup-overlay');
-    if (el) {
-      el.width = this.W;
-      el.height = this.H;
-      el.style.width = this.W + 'px';
-      el.style.height = this.H + 'px';
+    this.alignGpuLayers();
+    if (overlay) {
+      overlay.width = this.W;
+      overlay.height = this.H;
     }
-    this.syncDisplaySize();
-    // Resizing the overlay canvas clears it; force a fresh popup paint next frame.
     this.popupImg = null;
     this.popupShown = false;
   }
 
+  // A host can move without resizing. Use the existing idle GPU poll so opening
+  // a popup does not move the main canvas.
+  private alignGpuLayers(): void {
+    const c = this.canvas, overlay = this.popupCtx?.canvas;
+    if (!this.display || !overlay || !c.parentElement) return;
+    const r = c.parentElement.getBoundingClientRect();
+    const d = c.ownerDocument.defaultView?.devicePixelRatio || 1;
+    c.style.position = 'relative';
+    c.style.left = overlay.style.left = (Math.round(r.left * d) / d - r.left) + 'px';
+    c.style.top = overlay.style.top = (Math.round(r.top * d) / d - r.top) + 'px';
+  }
+
   private syncDisplaySize(): void {
     if (!this.display) return;
-    const { width, height } = this.display;
-    const c = this.canvas;
-    if (!this.gpu) {
-      c.style.width = width + 'px';
-      c.style.height = height + 'px';
-      return;
-    }
-    const wrap = c.parentElement;
-    if (wrap?.dataset.libxulGlwrap !== '1') return;
-    // Keep the transferred canvas and popup in device pixels. Scale their common
-    // surface once; the outer box reserves only the logical viewport in layout.
-    let box = wrap.parentElement;
-    if (!box || box.dataset.libxulViewport !== '1') {
-      box = c.ownerDocument.createElement('div');
-      box.dataset.libxulViewport = '1';
-      box.style.overflow = 'hidden';
-      wrap.parentNode!.insertBefore(box, wrap);
-      box.appendChild(wrap);
-    }
-    box.style.width = width + 'px';
-    box.style.height = height + 'px';
-    wrap.style.transformOrigin = '0 0';
-    wrap.style.transform = `scale(${width / this.W},${height / this.H})`;
+    this.canvas.style.width = this.display.width + 'px';
+    this.canvas.style.height = this.display.height + 'px';
   }
 
   private mods(e: MouseEvent | KeyboardEvent | WheelEvent): number {
