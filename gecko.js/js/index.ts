@@ -483,7 +483,8 @@ export class Gecko {
     const m = this.mod!;
     const i32 = () => m.HEAP32, u8 = () => m.HEAPU8;
     const set = (off: number, v: number) => { i32()[(this.cmd + off) >> 2] = v | 0; };
-    set(W, this.W); set(H, this.H);
+    const width = this.W, height = this.H;
+    set(W, width); set(H, height);
     set(OP, item.op);
     set(EVTYPE, item.evType || 0);
     set(EX, item.x || 0); set(EY, item.y || 0);
@@ -523,7 +524,8 @@ export class Gecko {
         ? this.dec.decode(new Uint8Array(u8().subarray(resPtr, resPtr + len)))
         : '';
     }
-    const n = this.blit();
+    // 命令等待期间可能已调整画布大小；旧帧不能按新行宽绘制，即使总像素数相同。
+    const n = width === this.W && height === this.H ? this.blit() : 0;
     if (item.op === OP_MOUSE) {
       const ck = i32()[(this.cmd + CURSOR) >> 2];
       this.canvas.style.cursor = CURSORS[ck] || 'auto';
@@ -536,6 +538,7 @@ export class Gecko {
     const m = this.mod!;
     const i32 = m.HEAP32, u8 = m.HEAPU8;
     const resPtr = i32[(this.cmd + RES) >> 2], len = i32[(this.cmd + LEN) >> 2];
+    if (resPtr && len !== this.W * this.H * 4) return 0;
     // GPU mode: WebRender already presented the main scene to #glout; the result
     // buffer (if any) is the popup overlay. Draw it on the 2D overlay above #glout.
     if (this.gpu) { this.drawPopupOverlay(resPtr, len); return 0; }
