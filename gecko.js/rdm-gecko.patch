@@ -1,0 +1,289 @@
+diff --git a/devtools/client/responsive/index.js b/devtools/client/responsive/index.js
+index 4eb45f576e..e6787ac48e 100644
+--- a/devtools/client/responsive/index.js
++++ b/devtools/client/responsive/index.js
+@@ -36,12 +36,15 @@ const {
+ } = require("resource://devtools/client/responsive/actions/devices.js");
+ const {
+   addViewport,
++  changePixelRatio,
+   removeDeviceAssociation,
+   resizeViewport,
+   zoomViewport,
+ } = require("resource://devtools/client/responsive/actions/viewports.js");
+ const {
+   changeDisplayPixelRatio,
++  changeUserAgent,
++  toggleTouchSimulation,
+ } = require("resource://devtools/client/responsive/actions/ui.js");
+ 
+ // Exposed for use by tests
+@@ -99,17 +102,56 @@ const bootstrap = {
+   },
+ };
+ 
++// Set by ResponsiveUI when the embedder owns this tab's viewport: the device, DPR,
++// user agent and touch simulation shared by all tabs are not restored.
++let keepSharedDevice = false;
++
+ // manager.js sends a message to signal init
+-message.wait(window, "init").then(() => bootstrap.init());
++message.wait(window, "init").then(data => {
++  keepSharedDevice = !!data?.keepSharedDevice;
++  bootstrap.init();
++});
+ 
+ // manager.js sends a message to signal init is done, which can be used for delayed
+ // startup work that shouldn't block initial load
+ message.wait(window, "post-init").then(() => {
+   bootstrap.dispatch(loadDevices()).then(() => {
+-    bootstrap.dispatch(restoreDeviceState());
++    if (!keepSharedDevice) {
++      bootstrap.dispatch(restoreDeviceState());
++    }
+   });
+ });
+ 
++/**
++ * Reset the toolbar's DPR, user agent and touch simulation, which the store reads
++ * from the shared prefs, without writing those prefs for the other tabs.
++ */
++function resetSharedDeviceState() {
++  const saved = [
++    ["devtools.responsive.viewport.pixelRatio", "Int"],
++    ["devtools.responsive.userAgent", "Char"],
++    ["devtools.responsive.touchSimulation.enabled", "Bool"],
++  ].map(([name, type]) => ({
++    name,
++    type,
++    user: Services.prefs.prefHasUserValue(name),
++    value: Services.prefs[`get${type}Pref`](name),
++  }));
++  try {
++    bootstrap.dispatch(changePixelRatio(0, 0));
++    bootstrap.dispatch(changeUserAgent(""));
++    bootstrap.dispatch(toggleTouchSimulation(false));
++  } finally {
++    for (const { name, type, user, value } of saved) {
++      if (user) {
++        Services.prefs[`set${type}Pref`](name, value);
++      } else {
++        Services.prefs.clearUserPref(name);
++      }
++    }
++  }
++}
++
+ window.destroy = () => bootstrap.destroy();
+ // Allows quick testing of actions from the console
+ window.dispatch = action => bootstrap.dispatch(action);
+@@ -147,6 +189,9 @@ window.addInitialViewport = ({ userContextId }) => {
+     onDevicePixelRatioChange();
+     bootstrap.dispatch(changeDisplayPixelRatio(window.devicePixelRatio));
+     bootstrap.dispatch(addViewport(userContextId));
++    if (keepSharedDevice) {
++      resetSharedDeviceState();
++    }
+   } catch (e) {
+     console.error(e);
+   }
+diff --git a/devtools/client/responsive/manager.js b/devtools/client/responsive/manager.js
+index fa1c878479..11e097f658 100644
+--- a/devtools/client/responsive/manager.js
++++ b/devtools/client/responsive/manager.js
+@@ -125,7 +125,7 @@ class ResponsiveUIManager extends EventEmitter {
+     if (!this.isActiveForTab(tab)) {
+       this.initMenuCheckListenerFor(window);
+ 
+-      const ui = new ResponsiveUI(this, window, tab);
++      const ui = new ResponsiveUI(this, window, tab, options);
+       this.activeTabs.set(tab, ui);
+ 
+       // Explicitly not await on telemetry to avoid delaying RDM opening
+diff --git a/devtools/client/responsive/ui.js b/devtools/client/responsive/ui.js
+index df5aef651e..3143654fc8 100644
+--- a/devtools/client/responsive/ui.js
++++ b/devtools/client/responsive/ui.js
+@@ -79,14 +79,19 @@ class ResponsiveUI extends EventEmitter {
+    *        The main browser chrome window (that holds many tabs).
+    * @param {Tab} tab
+    *        The specific browser <tab> element this responsive instance is for.
++   * @param {object} options
++   *        See ResponsiveUIManager.openIfNeeded.
+    */
+-  constructor(manager, window, tab) {
++  constructor(manager, window, tab, options = {}) {
+     super();
+     this.manager = manager;
+     // The main browser chrome window (that holds many tabs).
+     this.browserWindow = window;
+     // The specific browser tab this responsive instance is for.
+     this.tab = tab;
++    // The embedder owns this tab's viewport: skip the device, DPR, user agent
++    // and touch simulation that the last RDM session of any tab left behind.
++    this.keepSharedDevice = !!options.keepSharedDevice;
+ 
+     // Flag set when destruction has begun.
+     this.destroying = false;
+@@ -292,7 +297,10 @@ class ResponsiveUI extends EventEmitter {
+     message.wait(rdmFrame.contentWindow, "script-init").then(async () => {
+       // Notify the frame window that the Resposnive UI manager has begun initializing.
+       // At this point, we can render our React content inside the frame.
+-      message.post(rdmFrame.contentWindow, "init");
++      message.post(rdmFrame.contentWindow, {
++        type: "init",
++        keepSharedDevice: this.keepSharedDevice,
++      });
+       // Wait for the tools to be rendered above the content. The frame script will
+       // then dispatch the necessary actions to the Redux store to give the toolbar the
+       // state it needs.
+@@ -658,7 +666,21 @@ class ResponsiveUI extends EventEmitter {
+     }
+   }
+ 
+-  async onChangeDevice(event) {
++  /**
++   * Run device profile updates one after another, so a reset that is still
++   * awaiting the actor cannot land after a device picked right behind it.
++   */
++  queueDeviceUpdate(update) {
++    const run = (this.deviceUpdate || Promise.resolve()).then(update);
++    this.deviceUpdate = run.catch(console.error);
++    return run;
++  }
++
++  onChangeDevice(event) {
++    return this.queueDeviceUpdate(() => this.applyDevice(event));
++  }
++
++  async applyDevice(event) {
+     const { pixelRatio, touch, userAgent } = event.data.device;
+     let reloadNeeded = false;
+     await this.updateDPPX(pixelRatio);
+@@ -730,7 +752,11 @@ class ResponsiveUI extends EventEmitter {
+     this.manager.closeIfNeeded(browserWindow, tab);
+   }
+ 
+-  async onRemoveDeviceAssociation(event) {
++  onRemoveDeviceAssociation(event) {
++    return this.queueDeviceUpdate(() => this.removeDeviceAssociation(event));
++  }
++
++  async removeDeviceAssociation(event) {
+     const { resetProfile } = event.data;
+ 
+     if (resetProfile) {
+@@ -947,8 +973,10 @@ class ResponsiveUI extends EventEmitter {
+       return;
+     }
+ 
+-    const hasDeviceState = await this.hasDeviceState();
+-    if (hasDeviceState) {
++    // With keepSharedDevice the shared device, DPR, user agent and touch
++    // simulation are not restored, so the page never loads with another tab's UA.
++    const keep = this.keepSharedDevice;
++    if (!keep && (await this.hasDeviceState())) {
+       // Return if there is a device state to restore, this will be done when the
+       // device list is loaded after the post-init.
+       return;
+@@ -958,18 +986,18 @@ class ResponsiveUI extends EventEmitter {
+       "devtools.responsive.viewport.height",
+       0
+     );
+-    const pixelRatio = Services.prefs.getIntPref(
+-      "devtools.responsive.viewport.pixelRatio",
+-      0
+-    );
+-    const touchSimulationEnabled = Services.prefs.getBoolPref(
+-      "devtools.responsive.touchSimulation.enabled",
+-      false
+-    );
+-    const userAgent = Services.prefs.getCharPref(
+-      "devtools.responsive.userAgent",
+-      ""
+-    );
++    const pixelRatio = keep
++      ? 0
++      : Services.prefs.getIntPref("devtools.responsive.viewport.pixelRatio", 0);
++    const touchSimulationEnabled =
++      !keep &&
++      Services.prefs.getBoolPref(
++        "devtools.responsive.touchSimulation.enabled",
++        false
++      );
++    const userAgent = keep
++      ? ""
++      : Services.prefs.getCharPref("devtools.responsive.userAgent", "");
+     const width = Services.prefs.getIntPref(
+       "devtools.responsive.viewport.width",
+       0
+diff --git a/devtools/client/responsive/utils/message.js b/devtools/client/responsive/utils/message.js
+index d06f95ab27..cc04b89bab 100644
+--- a/devtools/client/responsive/utils/message.js
++++ b/devtools/client/responsive/utils/message.js
+@@ -13,7 +13,7 @@ function wait(win, type) {
+         return;
+       }
+       win.removeEventListener("message", onMessage);
+-      resolve();
++      resolve(event.data);
+     };
+     win.addEventListener("message", onMessage);
+   });
+diff --git a/devtools/server/actors/emulation/touch-simulator.js b/devtools/server/actors/emulation/touch-simulator.js
+index 70fa2c092c..c96b706f2c 100644
+--- a/devtools/server/actors/emulation/touch-simulator.js
++++ b/devtools/server/actors/emulation/touch-simulator.js
+@@ -230,13 +230,50 @@ class TouchSimulator {
+    *        The type of the touch event.
+    */
+   sendTouchEvent(win, clientX, clientY, type) {
++    let x = clientX,
++      y = clientY;
++    // In-process <browser> (single-process embedding): content shares the chrome
++    // widget, and synthesizeTouchEvent's CSS->widget conversion ignores chrome-side
++    // transforms on the <browser> (RDM zoom, embedder scaling), so the touch would
++    // land at clientX/zoom. Map the point into the chrome document through the
++    // real layout transforms and synthesize there instead.
++    const chromeDoc = this.simulatorTarget.ownerDocument;
++    if (chromeDoc && chromeDoc !== win.document) {
++      // No layout box (navigating, hidden) or degenerate geometry: drop the touch
++      // rather than throw or send NaN.
++      const [own] = win.document.getBoxQuads?.() ?? [];
++      const [q] = own ? win.document.getBoxQuads({ relativeTo: chromeDoc }) : [];
++      const w = own && own.p2.x - own.p1.x,
++        h = own && own.p4.y - own.p1.y;
++      if (!q || !(w > 0) || !(h > 0) || !Number.isFinite(clientX) || !Number.isFinite(clientY)) {
++        return false;
++      }
++      const u = (clientX - own.p1.x) / w,
++        v = (clientY - own.p1.y) / h;
++      x = q.p1.x + u * (q.p2.x - q.p1.x) + v * (q.p4.x - q.p1.x);
++      y = q.p1.y + u * (q.p2.y - q.p1.y) + v * (q.p4.y - q.p1.y);
++      // Clamp into the <browser>'s on-screen box, 1px inside so device-px rounding
++      // can't land on the chrome UI around it when a drag leaves the viewport.
++      const r = this.simulatorTarget.getBoundingClientRect();
++      if (!Number.isFinite(x) || !Number.isFinite(y) || !(r.width > 2) || !(r.height > 2)) {
++        return false;
++      }
++      // touchstart picks the target; never start one outside the content (it would hit
++      // RDM handles or other chrome). move/end keep the start's target, so clamp them.
++      if (type === "touchstart" && (x < r.left || x > r.right || y < r.top || y > r.bottom)) {
++        return false;
++      }
++      x = Math.min(Math.max(x, r.left + 1), r.right - 1);
++      y = Math.min(Math.max(y, r.top + 1), r.bottom - 1);
++      win = chromeDoc.defaultView;
++    }
+     win.synthesizeTouchEvent(
+       type,
+       [
+         {
+           identifier: 0,
+-          offsetX: clientX,
+-          offsetY: clientY,
++          offsetX: x,
++          offsetY: y,
+           radiiX: 0,
+           radiiY: 0,
+         },

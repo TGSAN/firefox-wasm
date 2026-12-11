@@ -167,7 +167,8 @@ int main() {
           break;
         case 1:  // mouse
           do_mouse(g_cmd->evType, g_cmd->ex, g_cmd->ey, g_cmd->button,
-                   g_cmd->clickCount, g_cmd->buttons, g_cmd->modifiers);
+                   g_cmd->clickCount, g_cmd->buttons, g_cmd->modifiers,
+                   g_cmd->trusted != 0);
           PumpEvents();
           break;
         case 2:  // keyboard

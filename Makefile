@@ -107,6 +107,8 @@ release:
 firefox: firefox/.git
 	@test "$$(git -C firefox rev-parse HEAD)" = "$(FIREFOX_REF)" || { \
 	  echo "firefox/ is not at $(FIREFOX_REF); use a fresh checkout or update it explicitly." >&2; exit 1; }
+	@if ! git -C firefox apply --reverse --check ../gecko.js/rdm-gecko.patch 2>/dev/null; then \
+	  git -C firefox apply ../gecko.js/rdm-gecko.patch; fi
 firefox/.git:
 	git init -q firefox
 	git -C firefox remote add origin $(FIREFOX_URL) 2>/dev/null || true

@@ -167,6 +167,7 @@ struct XulCmd {
   int32_t deltaY;     // wheel delta y (px)
   char keyValue[64];  // key string ("a", "Enter", "ArrowLeft", ...)
   int32_t cursor;     // OUTPUT: StyleCursorKind under the pointer (host mirrors it)
+  int32_t trusted;    // mouse: 1 = host hardware input (isTrusted), 0 = synthetic/automation
 };
 
 // ---- shared globals (defined in the file noted; extern everywhere else) ----
@@ -191,7 +192,7 @@ uint8_t* paint_popup_overlay(int width, int height);         // embed-paint.cpp
 void PumpEvents();                                           // embed-paint.cpp
 
 void do_mouse(int evType, int x, int y, int button, int clickCount,
-              int buttons, int modifiers);                   // embed-input.cpp
+              int buttons, int modifiers, bool trusted);     // embed-input.cpp
 void do_wheel(int x, int y, double dx, double dy, int modifiers);
 void do_key(int evType, const char* keyUtf8, int keyCode, int charCode,
             int modifiers);

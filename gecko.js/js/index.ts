@@ -130,7 +130,7 @@ const ST = 0, W = 4, H = 8, RES = 12, LEN = 16, URLOFF = 20;
 const OP = URLOFF + 8192,
   EVTYPE = OP + 4, EX = OP + 8, EY = OP + 12, BTN = OP + 16, BTNS = OP + 20,
   CLICKS = OP + 24, MODS = OP + 28, KEYCODE = OP + 32, CHARCODE = OP + 36,
-  DX = OP + 40, DY = OP + 44, KEYVAL = OP + 48, CURSOR = KEYVAL + 64;
+  DX = OP + 40, DY = OP + 44, KEYVAL = OP + 48, CURSOR = KEYVAL + 64, TRUSTED = CURSOR + 4;
 
 const OP_LOAD = 0, OP_MOUSE = 1, OP_KEY = 2, OP_WHEEL = 3, OP_PAINT = 4, OP_EVAL = 5;
 const OP_CLIP_SET = 9, OP_SET_DPR = 10;
@@ -183,6 +183,7 @@ interface Cmd {
   op: number; evType?: number; x?: number; y?: number; button?: number;
   buttons?: number; clickCount?: number; modifiers?: number; keyCode?: number;
   charCode?: number; deltaX?: number; deltaY?: number; key?: string; url?: string;
+  trusted?: boolean; // mouse: host hardware input (Event.isTrusted)
   resolve?: (v: number | string | null) => void;
 }
 
@@ -495,6 +496,7 @@ export class Gecko {
     set(KEYCODE, item.keyCode || 0);
     set(CHARCODE, item.charCode || 0);
     set(DX, item.deltaX || 0); set(DY, item.deltaY || 0);
+    set(TRUSTED, item.trusted ? 1 : 0);
     if (item.op === OP_LOAD || item.op === OP_EVAL || item.op === OP_CLIP_SET || item.op === OP_SET_DPR) {
       const bytes = this.enc.encode(item.url || '');
       if (bytes.length >= 8190) return null;
@@ -744,7 +746,7 @@ export class Gecko {
       drag = undefined;
       if (c.hasPointerCapture(event.pointerId)) c.releasePointerCapture(event.pointerId);
       const { x, y } = this.xy(event);
-      this.run({ op: OP_MOUSE, evType: 2, x, y, button: 0, buttons: event.buttons & ~1, modifiers: this.mods(event) });
+      this.run({ op: OP_MOUSE, evType: 2, x, y, button: 0, buttons: event.buttons & ~1, modifiers: this.mods(event), trusted: event.isTrusted });
     };
     on('pointerdown', (e) => {
       if (e.isTrusted && e.pointerType === 'mouse' && e.button === 0) {
@@ -756,13 +758,13 @@ export class Gecko {
     on('pointercancel', (e) => { if (e.pointerId === drag?.pointerId) forgetDrag(); });
     on('lostpointercapture', (e) => { if (e.pointerId === drag?.pointerId) forgetDrag(); });
     on('mouseup', (e) => { if (e.button === 0) drag = undefined; });
-    on('mousemove', (e) => { const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 0, x: p.x, y: p.y, buttons: e.buttons, modifiers: this.mods(e) }); });
-    on('mousedown', (e) => { c.focus(); const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 1, x: p.x, y: p.y, button: e.button, buttons: e.buttons, clickCount: e.detail, modifiers: this.mods(e) }); });
-    on('mouseup', (e) => { const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 2, x: p.x, y: p.y, button: e.button, buttons: e.buttons, clickCount: e.detail, modifiers: this.mods(e) }); });
+    on('mousemove', (e) => { const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 0, x: p.x, y: p.y, buttons: e.buttons, modifiers: this.mods(e), trusted: e.isTrusted }); });
+    on('mousedown', (e) => { c.focus(); const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 1, x: p.x, y: p.y, button: e.button, buttons: e.buttons, clickCount: e.detail, modifiers: this.mods(e), trusted: e.isTrusted }); });
+    on('mouseup', (e) => { const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 2, x: p.x, y: p.y, button: e.button, buttons: e.buttons, clickCount: e.detail, modifiers: this.mods(e), trusted: e.isTrusted }); });
     // Forward the contextmenu (evType=3) to the engine: a synthesized right
     // mousedown/up alone doesn't generate eContextMenu in the headless build, so
     // without this no context menu ever opens (embed-xul.cpp do_mouse).
-    on('contextmenu', (e) => { e.preventDefault(); const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 3, x: p.x, y: p.y, button: 2, buttons: e.buttons, modifiers: this.mods(e) }); });
+    on('contextmenu', (e) => { e.preventDefault(); const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 3, x: p.x, y: p.y, button: 2, buttons: e.buttons, modifiers: this.mods(e), trusted: e.isTrusted }); });
     on('wheel', (e) => {
       const p = this.xy(e);
       const mode = e.deltaMode;

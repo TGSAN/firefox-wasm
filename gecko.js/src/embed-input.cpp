@@ -4,7 +4,7 @@
 // Synthesize a mouse event (evType: 0 move, 1 down, 2 up) at CSS px (x,y) and
 // dispatch it through the full event path (hit-testing, focus, click synthesis).
 void do_mouse(int evType, int x, int y, int button, int clickCount,
-                     int buttons, int modifiers) {
+                     int buttons, int modifiers, bool trusted) {
   using namespace mozilla;
   if (!g_docShell) return;
   PresShell* ps = g_docShell->GetPresShell();
@@ -63,7 +63,10 @@ void do_mouse(int evType, int x, int y, int button, int clickCount,
   data.mInputSource = 1;  // MouseEvent.MOZ_SOURCE_MOUSE
   if (buttons >= 0) data.mButtons.Construct(buttons);
   if (clickCount > 0) data.mClickCount.Construct(clickCount);
-  dom::SynthesizeMouseEventOptions options;  // defaults are fine
+  dom::SynthesizeMouseEventOptions options;
+  // Host hardware input must not look like a test event: RDM's TouchSimulator
+  // drops MouseEvent.isSynthesized, so the default (true) disabled touch emulation.
+  options.mIsDOMEventSynthesized = !trusted;
   dom::Optional<OwningNonNull<dom::VoidFunction>> noCallback;
 
   auto rv = nsContentUtils::SynthesizeMouseEvent(ps, widget, type, ref, data,
