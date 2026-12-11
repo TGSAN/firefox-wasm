@@ -61,8 +61,11 @@ async function run(body, timeoutMs = 30000) {
 
 const PAGE = `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><body style="margin:0;height:6000px;background:linear-gradient(#fff,#88f)"><p>long page</p><script>
 window.__c = {};
-for (const t of ['touchstart','touchmove','touchend','pointerdown','pointermove','pointerup','mousedown','mousemove','mouseup','click'])
+for (const t of ['touchstart','touchmove','touchend','touchcancel','pointerdown','pointermove','pointerup','mousedown','mousemove','mouseup','click'])
   addEventListener(t, e => { const k = t + (e.pointerType ? ':' + e.pointerType : ''); __c[k] = (__c[k] || 0) + 1; }, { capture: true, passive: true });
+window.__pts = [];
+for (const t of ['touchstart','touchmove','touchend','touchcancel'])
+  addEventListener(t, e => { const p = e.changedTouches[0]; __pts.push([t, p.clientX, p.clientY]); }, { capture: true, passive: true });
 </script></body>`;
 
 try {
@@ -110,7 +113,8 @@ try {
   check('RDM touch override enabled', setup.override === 'enabled' && setup.coarse && setup.ontouch, JSON.stringify(setup));
 
   const counts = () => run(`const b = gBrowser.selectedBrowser, w = b.contentWindow; const c = Object.assign({}, w.wrappedJSObject.__c);
-    for (const k in w.wrappedJSObject.__c) delete w.wrappedJSObject.__c[k]; return { c, scrollY: w.scrollY, diag: Object.assign({}, window.__tdiag) };`);
+    for (const k in w.wrappedJSObject.__c) delete w.wrappedJSObject.__c[k];
+    const pts = JSON.parse(JSON.stringify(w.wrappedJSObject.__pts)); w.wrappedJSObject.__pts.length = 0; return { c, pts, scrollY: w.scrollY, diag: Object.assign({}, window.__tdiag) };`);
   await counts();
 
   // Real drag (host CDP mouse, isTrusted): upward 200px inside the content viewport.
@@ -127,16 +131,68 @@ try {
   check('drag: page scrolled (scrollY > 0)', drag.scrollY > 0, drag.scrollY);
 
   // Let the drag's fling settle: a tap during an APZ fling only stops it (no click).
-  for (let i = 0, prev = -1, cur; i < 40; i++, prev = cur) {
-    cur = await run(`return gBrowser.selectedBrowser.contentWindow.scrollY;`);
-    if (cur === prev) break;
-    await page.waitForTimeout(250);
-  }
+  const settle = async () => {
+    for (let i = 0, prev = -1, cur; i < 40; i++, prev = cur) {
+      cur = await run(`return gBrowser.selectedBrowser.contentWindow.scrollY;`);
+      if (cur === prev) break;
+      await page.waitForTimeout(250);
+    }
+  };
+  await settle();
   await counts();
   await page.mouse.click(x, t + h * 0.3); await page.waitForTimeout(1200);
   const click = await counts();
   console.log('click', JSON.stringify(click));
   check('click: content gets touchstart/touchend + click', click.c.touchstart > 0 && click.c.touchend > 0 && (click.c['click:touch'] || 0) > 0, JSON.stringify(click.c));
+
+  // Drag out and release elsewhere (real host CDP mouse): into the RDM chrome around the
+  // <browser>, and past the host canvas edge. The touch must end exactly once on release,
+  // moving back with buttons=0 must not touchmove, and the next tap must still click.
+  // Chrome release points around the <browser> (host px == chrome CSS px at DPR 1).
+  const chromePts = await run(`const b = gBrowser.selectedBrowser, r = b.getBoundingClientRect(), out = {};
+    const mid = e => { const q = e?.getBoundingClientRect(); return q && q.width && q.height ? [q.left + q.width / 2, q.top + q.height / 2] : null; };
+    const ui = ChromeUtils.importESModule("resource://devtools/shared/loader/Loader.sys.mjs").require("devtools/client/responsive/manager").getResponsiveUIForTab(gBrowser.selectedTab);
+    for (const [k, p] of [['RDM frame', [r.left - 12, r.top + r.height / 2]], ['RDM toolbar', ui.rdmFrame && [r.left + r.width / 2, ui.rdmFrame.getBoundingClientRect().top + 12]],
+        ['tab strip', mid(gBrowser.tabContainer)], ['urlbar', mid(document.getElementById('urlbar'))]]) {
+      if (!p || !(p[0] > 0 && p[1] > 0 && p[0] < innerWidth && p[1] < innerHeight)) continue;
+      const el = document.elementFromPoint(p[0], p[1]);
+      if (el && el !== b && !b.contains(el)) out[k] = { p, el: el.localName + '#' + el.id + '.' + el.className };
+    }
+    return out;`);
+  console.log('chrome release points', JSON.stringify(chromePts));
+  const outs = [...Object.entries(chromePts).map(([k, v]) => [k, v.p]),
+    ['outside host canvas (right)', [W + 40, t + h * 0.5]], ['outside host canvas (top)', [x, -40]],
+    ['outside host canvas (left)', [-40, t + h * 0.5]], ['outside host canvas (bottom)', [x, H + 40]]];
+  for (const [name, out] of outs) {
+    if (!out) { check(`drag-out ${name}: release point found`, false); continue; }
+    await settle(); await counts();
+    const sx0 = x, sy0 = t + h * 0.5;
+    await page.mouse.move(sx0, sy0); await page.mouse.down();
+    for (let i = 1; i <= 8; i++) { await page.mouse.move(sx0 + (out[0] - sx0) * i / 8, sy0 + (out[1] - sy0) * i / 8); await page.waitForTimeout(30); }
+    await page.mouse.up(); await page.waitForTimeout(800);
+    const rel = await counts();
+    const ends = (rel.c.touchend || 0) + (rel.c.touchcancel || 0);
+    check(`drag-out ${name}: one touchstart, touchend/cancel exactly once on release`, rel.c.touchstart === 1 && ends === 1, JSON.stringify(rel.c));
+    // The end must land where the gesture last was in content, not at the outside release point.
+    const endPt = rel.pts.findLast(p => p[0] === 'touchend' || p[0] === 'touchcancel'), lastPt = rel.pts.findLast(p => p[0] === 'touchstart' || p[0] === 'touchmove');
+    check(`drag-out ${name}: touchend at last in-content touch point (no jump)`, endPt && lastPt && Math.hypot(endPt[1] - lastPt[1], endPt[2] - lastPt[2]) <= 2, JSON.stringify({ endPt, lastPt }));
+    for (let i = 1; i <= 8; i++) { await page.mouse.move(out[0] + (sx0 - out[0]) * i / 8, out[1] + (sy0 - out[1]) * i / 8); await page.waitForTimeout(30); }
+    await page.mouse.move(sx0 + 30, sy0 - 60); await page.waitForTimeout(800);
+    const back = await counts();
+    check(`drag-out ${name}: moving back with buttons=0 sends no touch events`, !back.c.touchmove && !back.c.touchend && !back.c.touchcancel && !back.c.touchstart, JSON.stringify(back.c));
+    await settle(); await counts();
+    await page.mouse.click(x, t + h * 0.3); await page.waitForTimeout(1200);
+    const tap = await counts();
+    check(`drag-out ${name}: next tap still clicks`, tap.c.touchstart === 1 && tap.c.touchend === 1 && (tap.c['click:touch'] || 0) > 0, JSON.stringify(tap.c));
+  }
+
+  // Held drag across ordinary elements must keep tracking (no early end).
+  await settle(); await counts();
+  await page.mouse.move(x, t + h * 0.8); await page.mouse.down();
+  for (let i = 1; i <= 10; i++) { await page.mouse.move(x + (i % 2 ? 40 : -40), t + h * 0.8 - 30 * i); await page.waitForTimeout(30); }
+  await page.mouse.up(); await page.waitForTimeout(800);
+  const held = await counts();
+  check('held drag: touchmoves continue until real release, one touchend', held.c.touchstart === 1 && held.c.touchmove >= 5 && held.c.touchend === 1 && !held.c.touchcancel, JSON.stringify(held.c));
 
   // Real host wheel over content (CDP, isTrusted) still scrolls with touch simulation on.
   const before = (await counts()).scrollY;

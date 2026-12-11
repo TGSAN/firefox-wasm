@@ -231,10 +231,86 @@ index d06f95ab27..cc04b89bab 100644
      win.addEventListener("message", onMessage);
    });
 diff --git a/devtools/server/actors/emulation/touch-simulator.js b/devtools/server/actors/emulation/touch-simulator.js
-index 70fa2c092c..c96b706f2c 100644
+index 70fa2c092c..561aef63a0 100644
 --- a/devtools/server/actors/emulation/touch-simulator.js
 +++ b/devtools/server/actors/emulation/touch-simulator.js
-@@ -230,13 +230,50 @@ class TouchSimulator {
+@@ -58,6 +58,10 @@ class TouchSimulator {
+       // event dispatched manually within content documents
+       this.simulatorTarget.addEventListener(evt, this, true, false);
+     });
++    // A release over other chrome (toolbar, urlbar, RDM toolbar iframe) never reaches
++    // the <browser>; the window root sees every chrome and in-process content event.
++    this._windowRoot = this.simulatorTarget.ownerDocument?.defaultView?.windowRoot;
++    this._windowRoot?.addEventListener("mouseup", this._onOutsideUp, true, false);
+ 
+     this.enabled = true;
+   }
+@@ -70,6 +74,8 @@ class TouchSimulator {
+     EVENTS_TO_HANDLE.forEach(evt => {
+       this.simulatorTarget.removeEventListener(evt, this, true);
+     });
++    this._windowRoot?.removeEventListener("mouseup", this._onOutsideUp, true);
++    this._windowRoot = null;
+     this.enabled = false;
+   }
+ 
+@@ -161,6 +167,13 @@ class TouchSimulator {
+           return;
+         }
+ 
++        // Primary button already up (release lost to capture): end the touch here.
++        if (!(evt.buttons & 1)) {
++          this._endAtLastPoint();
++          evt.preventDefault();
++          evt.stopImmediatePropagation();
++          return;
++        }
+         type = "touchmove";
+         const deltaY = evt.screenY - this.previousScreenY;
+         this.previousScreenY = evt.screenY;
+@@ -192,12 +205,41 @@ class TouchSimulator {
+     const target = eventTarget || this.target;
+     if (target && type) {
+       this.sendTouchEvent(content, evt.clientX, evt.clientY, type);
++      // Last point in the gesture's own content, for ending it when the release is lost.
++      this._last = type == "touchend" ? null : [content, evt.clientX, evt.clientY];
+     }
+ 
+     evt.preventDefault();
+     evt.stopImmediatePropagation();
+   }
+ 
++  // End an active touch, in the window that started it, when the real primary release
++  // lands outside that content (handleEvent covers releases inside it).
++  _onOutsideUp = evt => {
++    if (
++      !this.target ||
++      evt.button ||
++      evt.inputSource != evt.MOZ_SOURCE_MOUSE ||
++      evt.isSynthesized ||
++      this.getContent(evt.target) === this.getContent(this.target)
++    ) {
++      return;
++    }
++    this._endAtLastPoint();
++  };
++
++  // The release point belongs to another document, so end at the last point the gesture
++  // reached in its original content instead of jumping there.
++  _endAtLastPoint() {
++    const [content, x, y] = this._last || [];
++    this.target = null;
++    this._last = null;
++    if (content && !Cu.isDeadWrapper(content)) {
++      content.clearTimeout(this._contextMenuTimeout);
++      this.sendTouchEvent(content, x, y, "touchend");
++    }
++  }
++
+   sendContextMenu({ target, clientX, clientY, screenX, screenY }) {
+     const view = target.documentGlobal;
+     const evt = new view.PointerEvent("contextmenu", {
+@@ -230,13 +272,50 @@ class TouchSimulator {
     *        The type of the touch event.
     */
    sendTouchEvent(win, clientX, clientY, type) {
