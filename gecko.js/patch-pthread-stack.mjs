@@ -4,12 +4,11 @@ const path = process.argv[2];
 const source = readFileSync(path, 'utf8');
 const anchor = 'function establishStackSpace(pthread_ptr) {';
 const patch = `
-  // Wait for the pthread descriptor to become visible, then refresh typed views.
-  if (wasmMemory.buffer.byteLength < pthread_ptr + 56) {
-    const wait = new Int32Array(new SharedArrayBuffer(4));
-    for (let i = 0; i < 5000 && wasmMemory.buffer.byteLength < pthread_ptr + 56; i++) {
-      Atomics.wait(wait, 0, 0, 1);
-    }
+  // 强制同步其他线程扩容后的共享视图；阻塞等待不会刷新旧 buffer。
+  const descriptorEnd = (pthread_ptr >>> 0) + 56;
+  if (wasmMemory.buffer.byteLength < descriptorEnd) {
+    wasmMemory.grow(0);
+    assert(wasmMemory.buffer.byteLength >= descriptorEnd, 'pthread descriptor outside shared memory');
   }
   updateMemoryViews();`;
 if (source.split(anchor).length !== 2) throw new Error('Unexpected emscripten pthread stack glue');

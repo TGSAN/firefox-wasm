@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>运行中</title>
+<body><script>
+function root(x) { return Math.sqrt(x); }
+function rounded(x) { return Math.ceil(x / 3); }
+function remainder(x, y) { return x % y; }
+function negate(x) { return !x; }
+function wave(x) { return Math.sin(x); }
+function unsignedMod(x) { return ((x >>> 0) % 10) | 0; }
+function unsignedDiv(x) { return ((x >>> 0) / 10) | 0; }
+function check(actual, expected) {
+  if (!Object.is(actual, expected)) throw Error(`${actual} != ${expected}`);
+}
+try {
+  for (let i = 0; i < 40000; ++i) {
+    const x = i & 127;
+    check(root(x * x), x);
+    check(rounded(x), Math.ceil(x / 3));
+    check(remainder(x, 8), x & 7);
+    check(negate(x), x === 0);
+    check(wave(x), Math.sin(x));
+  }
+  for (let i = 0; i < 40000; ++i) {
+    check(unsignedMod(-1), 5);
+    check(unsignedDiv(-1), 429496729);
+  }
+  check(rounded(-1), -0);
+  check(remainder(-8, 8), -0);
+  check(remainder(1, 0), NaN);
+  check(negate(document.all), true);
+  let calls = 0;
+  const original = Math.sqrt;
+  try {
+    Math.sqrt = x => { ++calls; return x + 1; };
+    check(root(9), 10);
+    check(calls, 1);
+    Object.defineProperty(Math, 'sqrt', {configurable: true, get() { ++calls; return original; }});
+    check(root(9), 3);
+    check(calls, 2);
+  } finally {
+    Object.defineProperty(Math, 'sqrt', {value: original, writable: true, configurable: true});
+  }
+  document.title = 'PASS numeric';
+} catch (err) {
+  document.title = 'FAIL ' + err.message;
+  throw err;
+}
+document.body.textContent = document.title;
+</script>

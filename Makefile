@@ -66,6 +66,7 @@ export MOZ_BUILD_DATE := $(shell date +%Y%m%d%H%M%S)
 OBJDIR := $(ROOT)/obj-full-emscripten$(if $(RELEASE),-release)
 LIBXUL := $(OBJDIR)/dist/bin/libxul.so
 ENGINE_REVISION := $(OBJDIR)/.firefox-revision
+ENGINE_KEY := $(FIREFOX_REF):$(shell sha256sum gecko.js/runtime-gecko.patch | cut -d" " -f1)
 
 # The files we treat as "configuration": editing one of these should force a
 # reconfigure, anything else should not. `mach build` decides on its own whether
@@ -109,6 +110,8 @@ firefox: firefox/.git
 	  echo "firefox/ is not at $(FIREFOX_REF); use a fresh checkout or update it explicitly." >&2; exit 1; }
 	@if ! git -C firefox apply --reverse --check ../gecko.js/rdm-gecko.patch 2>/dev/null; then \
 	  git -C firefox apply ../gecko.js/rdm-gecko.patch; fi
+	@if ! git -C firefox apply --reverse --check ../gecko.js/runtime-gecko.patch 2>/dev/null; then \
+	  git -C firefox apply ../gecko.js/runtime-gecko.patch; fi
 firefox/.git:
 	git init -q firefox
 	git -C firefox remote add origin $(FIREFOX_URL) 2>/dev/null || true
@@ -121,7 +124,7 @@ vendor: firefox
 
 check-engine-revision:
 	@if { [ -e "$(LIBXUL)" ] || [ -f "$(ENGINE_REVISION)" ]; } && \
-	  [ "$$(cat "$(ENGINE_REVISION)" 2>/dev/null)" != "$(FIREFOX_REF)" ]; then \
+	  [ "$$(cat "$(ENGINE_REVISION)" 2>/dev/null)" != "$(ENGINE_KEY)" ]; then \
 	  echo "$(OBJDIR) has unverified or mismatched engine artifacts; move it aside and rebuild." >&2; exit 1; \
 	fi
 
@@ -148,7 +151,7 @@ build: check-engine-revision vendor $(EMSDK_STAMP)
 	cd firefox && ./mach build || true
 	bash gecko.js/relink-engine-r.sh
 	cd firefox && ./mach build
-	printf '%s\n' "$(FIREFOX_REF)" > "$(ENGINE_REVISION)"
+	printf '%s\n' "$(ENGINE_KEY)" > "$(ENGINE_REVISION)"
 
 # Force a reconfigure. Needed when you change something configure inspects that
 # isn't in CONFIGURE_INPUTS (e.g. after re-checking out firefox/): `build` above

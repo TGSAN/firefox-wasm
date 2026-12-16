@@ -109,3 +109,24 @@ test('create_stream throw invalidates the conn', () => {
   assert.ok(t.calls.some((x) => x[0] === 'error' && x[1] === 1));
   assert.equal(t.WISP.conn, null);
 });
+
+test('明确拒绝仅对相同目标退避，过期后重新由网关判定', () => {
+  const t = setup();
+  t.WISP.doConnect(1, 0x04030201, 443);
+  const c = t.clients[0];
+  c.onopen();
+  c.streams[0].onclose(0x48);
+  t.WISP.doConnect(2, 0x04030201, 443);
+  assert.equal(c.streams.length, 1);
+  assert.deepEqual(t.calls.at(-1), ['error', 1, 111]);
+  const [[retryId, retry]] = [...t.timers].slice(-1);
+  t.timers.delete(retryId);
+  retry();
+  assert.deepEqual(t.calls.slice(-2), [['error', 1, 111], ['error', 2, 111]]);
+  t.WISP.doConnect(3, 0x04030201, 80);
+  c.streams[1].onclose(2);
+  assert.deepEqual(t.calls.at(-1), ['eof', 3]);
+  t.fire();
+  t.WISP.doConnect(4, 0x04030201, 443);
+  assert.equal(c.streams.length, 3);
+});

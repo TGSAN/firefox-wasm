@@ -1,0 +1,1087 @@
+diff --git a/dom/canvas/WebGL2Context.cpp b/dom/canvas/WebGL2Context.cpp
+index ee7c2845c1..4f45216457 100644
+--- a/dom/canvas/WebGL2Context.cpp
++++ b/dom/canvas/WebGL2Context.cpp
+@@ -137,7 +137,10 @@ bool WebGLContext::InitWebGL2(FailureReason* const out_failReason) {
+   }
+ 
+   if (gl->IsSupported(gl::GLFeature::prim_restart_fixed)) {
+-    gl->fEnable(LOCAL_GL_PRIMITIVE_RESTART_FIXED_INDEX);
++    // WebGL2 always enables fixed-index restart and rejects the GLES toggle.
++    if (gl->GetContextType() != gl::GLContextType::Emscripten) {
++      gl->fEnable(LOCAL_GL_PRIMITIVE_RESTART_FIXED_INDEX);
++    }
+   } else {
+     MOZ_ASSERT(gl->IsSupported(gl::GLFeature::prim_restart));
+   }
+diff --git a/dom/canvas/WebGLFramebuffer.cpp b/dom/canvas/WebGLFramebuffer.cpp
+index a40bad8d40..a06f01612a 100644
+--- a/dom/canvas/WebGLFramebuffer.cpp
++++ b/dom/canvas/WebGLFramebuffer.cpp
+@@ -239,7 +239,8 @@ void WebGLFBAttachPoint::DoAttachment(gl::GLContext* const gl,
+         imageTarget = LOCAL_GL_TEXTURE_CUBE_MAP_POSITIVE_X + Layer();
+       }
+ 
+-      if (attachmentPoint == LOCAL_GL_DEPTH_STENCIL_ATTACHMENT) {
++      if (attachmentPoint == LOCAL_GL_DEPTH_STENCIL_ATTACHMENT &&
++          !gl->IsWebGL1Backend()) {
+         gl->fFramebufferTexture2D(LOCAL_GL_FRAMEBUFFER,
+                                   LOCAL_GL_DEPTH_ATTACHMENT, imageTarget.get(),
+                                   texName, MipLevel());
+@@ -837,6 +838,12 @@ void WebGLFramebuffer::DoDeferredAttachments() const {
+                                LOCAL_GL_STENCIL_ATTACHMENT,
+                                LOCAL_GL_RENDERBUFFER, 0);
+ 
++  if (gl->IsWebGL1Backend()) {
++    gl->fFramebufferRenderbuffer(LOCAL_GL_FRAMEBUFFER,
++                                 LOCAL_GL_DEPTH_STENCIL_ATTACHMENT,
++                                 LOCAL_GL_RENDERBUFFER, 0);
++  }
++
+   const auto fn = [&](const WebGLFBAttachPoint& attach) {
+     MOZ_ASSERT(attach.mDeferAttachment);
+     if (attach.HasAttachment()) {
+diff --git a/dom/canvas/WebGLRenderbuffer.cpp b/dom/canvas/WebGLRenderbuffer.cpp
+index 92ee34da7d..bac9b617f1 100644
+--- a/dom/canvas/WebGLRenderbuffer.cpp
++++ b/dom/canvas/WebGLRenderbuffer.cpp
+@@ -29,7 +29,8 @@ static GLuint DoCreateRenderbuffer(gl::GLContext* gl) {
+ }
+ 
+ static bool EmulatePackedDepthStencil(gl::GLContext* gl) {
+-  return !gl->IsSupported(gl::GLFeature::packed_depth_stencil);
++  return !gl->IsWebGL1Backend() &&
++         !gl->IsSupported(gl::GLFeature::packed_depth_stencil);
+ }
+ 
+ WebGLRenderbuffer::WebGLRenderbuffer(WebGLContext* webgl)
+@@ -76,7 +77,12 @@ static GLenum DoRenderbufferStorageMaybeMultisample(gl::GLContext* gl,
+       if (!gl->IsGLES()) internalFormat = LOCAL_GL_RGB8;
+       break;
+ 
++    case LOCAL_GL_DEPTH24_STENCIL8:
++      if (gl->IsWebGL1Backend()) internalFormat = LOCAL_GL_DEPTH_STENCIL;
++      break;
++
+     case LOCAL_GL_DEPTH_COMPONENT16:
++      if (gl->IsWebGL1Backend()) break;
+       if (!gl->IsGLES() || gl->IsExtensionSupported(gl::GLContext::OES_depth24))
+         internalFormat = LOCAL_GL_DEPTH_COMPONENT24;
+       else if (gl->IsSupported(gl::GLFeature::packed_depth_stencil))
+@@ -194,7 +200,8 @@ void WebGLRenderbuffer::DoFramebufferRenderbuffer(
+     const GLenum attachment) const {
+   gl::GLContext* gl = mContext->gl;
+ 
+-  if (attachment == LOCAL_GL_DEPTH_STENCIL_ATTACHMENT) {
++  if (attachment == LOCAL_GL_DEPTH_STENCIL_ATTACHMENT &&
++      !gl->IsWebGL1Backend()) {
+     const GLuint stencilRB = (mSecondaryRB ? mSecondaryRB : mPrimaryRB);
+     gl->fFramebufferRenderbuffer(LOCAL_GL_FRAMEBUFFER,
+                                  LOCAL_GL_DEPTH_ATTACHMENT,
+diff --git a/gfx/gl/GLContext.h b/gfx/gl/GLContext.h
+index dfa478bf60..f0a3623448 100644
+--- a/gfx/gl/GLContext.h
++++ b/gfx/gl/GLContext.h
+@@ -310,6 +310,14 @@ class GLContext : public GenericAtomicRefCounted, public SupportsWeakPtr {
+ 
+   virtual GLContextType GetContextType() const = 0;
+ 
++  bool IsWebGL1Backend() const {
++#ifdef __EMSCRIPTEN__
++    return GetContextType() == GLContextType::Emscripten && Version() < 300;
++#else
++    return false;
++#endif
++  }
++
+   virtual bool IsCurrentImpl() const = 0;
+   virtual bool MakeCurrentImpl() const = 0;
+ 
+diff --git a/gfx/gl/GLContextProviderEmscripten.cpp b/gfx/gl/GLContextProviderEmscripten.cpp
+index 7dcada5f80..2904f1f372 100644
+--- a/gfx/gl/GLContextProviderEmscripten.cpp
++++ b/gfx/gl/GLContextProviderEmscripten.cpp
+@@ -221,8 +221,20 @@ class GLContextEmscripten final : public GLContext {
+   }
+ 
+   bool MakeCurrentImpl() const override {
+-    return emscripten_webgl_make_context_current(mContext) ==
+-           EMSCRIPTEN_RESULT_SUCCESS;
++    if (emscripten_webgl_make_context_current(mContext) !=
++        EMSCRIPTEN_RESULT_SUCCESS) {
++      return false;
++    }
++    if (!mPresent) {
++      // The SDK caches glGetString per thread, not per WebGL version. A stale
++      // ES3 version makes Gecko query ES3 limits on the next WebGL1 context.
++      EM_ASM({
++        var caches = GL.geckoStringCaches || (GL.geckoStringCaches = {});
++        var version = GL.currentContext.version;
++        GL.stringCache = caches[version] || (caches[version] = {});
++      });
++    }
++    return true;
+   }
+ 
+   bool IsCurrentImpl() const override {
+@@ -263,6 +275,16 @@ class GLContextEmscripten final : public GLContext {
+   ~GLContextEmscripten() {
+     MarkDestroyed();
+     if (mContext > 0) {
++      if (!mPresent) {
++        // SDK destruction unregisters the handle but leaves GPU release to GC.
++        EM_ASM({
++          var ctx = GL.contexts[$0 >>> 0].GLctx;
++          if (!ctx.isContextLost()) {
++            var ext = ctx.getExtension("WEBGL_lose_context");
++            if (ext) ext.loseContext();
++          }
++        }, mContext);
++      }
+       emscripten_webgl_destroy_context(mContext);
+     }
+   }
+diff --git a/gfx/gl/MozFramebuffer.cpp b/gfx/gl/MozFramebuffer.cpp
+index e383716243..4c9d98d386 100644
+--- a/gfx/gl/MozFramebuffer.cpp
++++ b/gfx/gl/MozFramebuffer.cpp
+@@ -108,7 +108,11 @@ MozFramebuffer::CreateForBackingWithSharedDepthAndStencil(
+                               colorTarget, colorName, 0);
+   }
+ 
+-  if (depthAndStencilBuffer) {
++  if (depthAndStencilBuffer && gl->IsWebGL1Backend()) {
++    gl->fFramebufferRenderbuffer(
++        LOCAL_GL_FRAMEBUFFER, LOCAL_GL_DEPTH_STENCIL_ATTACHMENT,
++        LOCAL_GL_RENDERBUFFER, depthAndStencilBuffer->mDepthRB);
++  } else if (depthAndStencilBuffer) {
+     gl->fFramebufferRenderbuffer(
+         LOCAL_GL_FRAMEBUFFER, LOCAL_GL_DEPTH_ATTACHMENT, LOCAL_GL_RENDERBUFFER,
+         depthAndStencilBuffer->mDepthRB);
+@@ -151,7 +155,10 @@ MozFramebuffer::CreateForBackingWithSharedDepthAndStencil(
+   {
+     GLContext::LocalErrorScope errorScope(*gl);
+ 
+-    if (gl->IsSupported(GLFeature::packed_depth_stencil)) {
++    if (gl->IsWebGL1Backend()) {
++      // WebGL1 requires the unsized packed format and a combined attachment.
++      depthRB = stencilRB = fnAllocRB(LOCAL_GL_DEPTH_STENCIL);
++    } else if (gl->IsSupported(GLFeature::packed_depth_stencil)) {
+       depthRB = fnAllocRB(LOCAL_GL_DEPTH24_STENCIL8);
+       stencilRB = depthRB;  // Ignore unused mStencilRB.
+     } else {
+@@ -217,7 +224,7 @@ DepthAndStencilBuffer::~DepthAndStencilBuffer() {
+   }
+ 
+   gl->DeleteRenderbuffer(mDepthRB);
+-  gl->DeleteRenderbuffer(mStencilRB);
++  if (mStencilRB != mDepthRB) gl->DeleteRenderbuffer(mStencilRB);
+ }
+ 
+ }  // namespace gl
+diff --git a/js/src/vm/PortableBaselineInterpret.cpp b/js/src/vm/PortableBaselineInterpret.cpp
+index effa2174e5..9702afb699 100644
+--- a/js/src/vm/PortableBaselineInterpret.cpp
++++ b/js/src/vm/PortableBaselineInterpret.cpp
+@@ -2519,7 +2519,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
+             // being the orphan BaselineStub frame that the old code crashed on.
+             uint64_t wbits;
+             int wjr;
+-            if (flags.isConstructing()) {
++            if (flags.isConstructing() || !cx.getCx()->runtime()->isMainRuntime()) {
+               wjr = 0;
+             } else {
+               StackVal* savedFP = ctx.stack.fp;
+diff --git a/js/src/wasm/WasmJitBackend.cpp b/js/src/wasm/WasmJitBackend.cpp
+index d903469112..047764a5c8 100644
+--- a/js/src/wasm/WasmJitBackend.cpp
++++ b/js/src/wasm/WasmJitBackend.cpp
+@@ -45,6 +45,7 @@ extern "C" void WJAddOsrTarget(uint32_t pcOff, uint32_t blockIdx);
+ #include "vm/GetterSetter.h"  // LoadGetterSetterFunction offsets
+ #include "vm/JSObject.h"
+ #include "vm/NativeObject.h"
++#include "vm/PlainObject.h"  // PlainObject::class_ (restart-mode entry reads)
+ #include "vm/Caches.h"        // js::MegamorphicCache (inline megamorphic prop cache)
+ #include "vm/PropertyKey.h"   // HashPropertyKeyThreadSafe (megamorphic cache hash)
+ #include "vm/Iteration.h"  // NativeIterator/PropertyIndex layout (LoadSlotByIteratorIndex)
+@@ -247,6 +248,8 @@ static bool WJTypeMaybeGC(jit::MIRType t) {
+ }
+ 
+ struct WJBackend {
++  bool canRestartInPBL = false;
++  uint32_t loopBudgetLocal = 0;  // i32: remaining back edges before PBL restart
+   std::vector<int32_t> localOf;  // def id -> wasm local index (-1 = none)
+   std::vector<uint8_t> localTy;  // valtype per declared local (index order)
+   uint32_t paramCount = 1;       // wasm param 0 = scratch base address (f64)
+@@ -744,7 +747,7 @@ static bool EmitTagGuardLocal(Encoder& e, WJBackend& be, uint32_t localIdx,
+   if (!e.writeOp(Op::I32Const) || !e.writeVarS32(int32_t(tag))) return false;
+   if (!e.writeOp(Op::I32Ne)) return false;
+   static int noBranch = WJGETENV("GECKO_WJ_GUARD_NOBRANCH") ? 1 : 0;
+-  if (noBranch) return e.writeOp(Op::Drop);  // PROBE: compute cond, no exit
++  if (noBranch && !be.canRestartInPBL) return e.writeOp(Op::Drop);  // PROBE: compute cond, no exit
+   if (!e.writeOp(Op::If) || !e.writeFixedU8(0x40)) return false;
+   static int unboxDbg = WJGETENV("GECKO_WJ_UNBOXDBG") ? 1 : 0;
+   if (unboxDbg) {
+@@ -784,7 +787,7 @@ static bool EmitDoubleGuardLocal(Encoder& e, WJBackend& be, uint32_t localIdx) {
+   }
+   if (!e.writeOp(Op::I32GtU)) return false;  // tag > CLEAR => not a double
+   static int noBranch = WJGETENV("GECKO_WJ_GUARD_NOBRANCH") ? 1 : 0;
+-  if (noBranch) return e.writeOp(Op::Drop);  // PROBE: compute cond, no exit
++  if (noBranch && !be.canRestartInPBL) return e.writeOp(Op::Drop);  // PROBE: compute cond, no exit
+   if (!e.writeOp(Op::If) || !e.writeFixedU8(0x40)) return false;
+   if (!EmitDeopt(e, be)) return false;
+   return e.writeOp(Op::End);
+@@ -856,7 +859,7 @@ static bool EmitUnboxLocal(Encoder& e, WJBackend& be, uint32_t localIdx,
+       // storm is NOT int32 tag guards -- see [[gbemu-deopt-storm]]). Kept for the
+       // workload with genuine int32/double instability on a hot int32 unbox.
+       static int relaxInt32 = WJGETENV("GECKO_WJ_RELAXINT32") ? 1 : 0;
+-      if (fallible && relaxInt32) return EmitRelaxedInt32Unbox(e, be, localIdx);
++      if (fallible && relaxInt32 && !be.canRestartInPBL) return EmitRelaxedInt32Unbox(e, be, localIdx);
+       if (fallible &&
+           !EmitTagGuardLocal(e, be, localIdx, TagWord(JSVAL_TYPE_INT32)))
+         return false;
+@@ -889,7 +892,7 @@ static bool EmitUnboxLocal(Encoder& e, WJBackend& be, uint32_t localIdx,
+       return GetLocal(e, localIdx) && e.writeOp(Op::I32WrapI64);
+     case MIRType::Double: {
+       static int infDbl = WJGETENV("GECKO_WJ_INFALLIBLE_DBL") ? 1 : 0;
+-      if (!fallible || infDbl) {
++      if (!fallible || (infDbl && !be.canRestartInPBL)) {
+         return GetLocal(e, localIdx) && e.writeOp(Op::F64ReinterpretI64);
+       }
+       static int selUnbox = WJGETENV("GECKO_WJ_SELUNBOX") ? 1 : 0;
+@@ -901,7 +904,7 @@ static bool EmitUnboxLocal(Encoder& e, WJBackend& be, uint32_t localIdx,
+         // (convert); only genuinely non-number values deopt.
+         // guard: deopt if tag > INT32 (skipped under SELNOGUARD probe -> zero exits)
+         static int selNoGuard = WJGETENV("GECKO_WJ_SELNOGUARD") ? 1 : 0;
+-        if (!selNoGuard) {
++        if (!selNoGuard || be.canRestartInPBL) {
+           if (!GetLocal(e, localIdx) || !e.writeOp(Op::I64Const) ||
+               !e.writeVarS64(32) || !e.writeOp(Op::I64ShrU) ||
+               !e.writeOp(Op::I32WrapI64) || !e.writeOp(Op::I32Const) ||
+@@ -1610,6 +1613,15 @@ static bool EmitDeoptResumeInline(Encoder& e, WJBackend& be) {
+ // the site's resume point -- this keeps the hot loop body tiny. Otherwise inline
+ // the full spill+resume sequence (single-block / reloop / terminator paths).
+ static bool EmitDeoptResume(Encoder& e, WJBackend& be) {
++  // WJCanRestartInPBL guarantees flag 2 is safe. Never enter WJH_RESUME
++  // with untraced wasm locals or reconstruct frames for these leaves.
++  if (be.canRestartInPBL) {
++    return EmitEnvRootPop(e, be) && EmitDepthPop(e, be) &&
++           e.writeOp(Op::F64Const) && e.writeFixedF64(2.0) &&
++           e.writeOp(Op::I64Const) &&
++           e.writeVarS64(int64_t(JS::UndefinedValue().asRawBits())) &&
++           e.writeOp(Op::Return);
++  }
+   static int noResume = WJGETENV("GECKO_WJ_NORESUME") ? 1 : 0;
+   if (noResume) return false;  // bisect: bail any function needing a resume
+   static int tinyDeopt = WJGETENV("GECKO_WJ_TINYDEOPT") ? 1 : 0;
+@@ -4263,7 +4275,7 @@ static bool EmitValue(Encoder& e, WJBackend& be, MInstruction* ins) {
+       // UNSAFE for polymorphic receivers, but CORRECT for monomorphic ones (same
+       // object, shape merely mutated) -- measures the ceiling if gbemu's shape-guard
+       // deopt storm were eliminated.
+-      if (WJGETENV("GECKO_WJ_NOSHAPEGUARD")) return GetOp(e, be, g->object());
++      if (!be.canRestartInPBL && WJGETENV("GECKO_WJ_NOSHAPEGUARD")) return GetOp(e, be, g->object());
+       // Megamorphic recompile: if every use is a derivable fixed-slot read, the
+       // reads become self-guarding EmitPropIC (handled in LoadFixedSlot), so this
+       // guard is a no-op passthrough -- NO deopt on a polymorphic receiver.
+@@ -4306,7 +4318,7 @@ static bool EmitValue(Encoder& e, WJBackend& be, MInstruction* ins) {
+       // Shape-guard PropIC hybrid: a convertible guard becomes a no-op passthrough;
+       // its dependent fixed/dynamic-slot reads emit a self-guarding baked PropIC
+       // (handled in LoadFixedSlot etc.). No deopt on a stale/poly/dictionary shape.
+-      if (WJShapeHybrid() && WJMegaConvertibleGuard(g, /*allowStores=*/false, /*stormProven=*/be.forceMega)) {
++      if (!be.canRestartInPBL && WJShapeHybrid() && WJMegaConvertibleGuard(g, /*allowStores=*/false, /*stormProven=*/be.forceMega)) {
+         if (WJGETENV("GECKO_WJ_HYBCONVLOG")) {
+           JSScript* ms = be.info ? be.info->script() : nullptr;
+           int nshapes = g->isGuardShapeList()
+@@ -4360,7 +4372,7 @@ static bool EmitValue(Encoder& e, WJBackend& be, MInstruction* ins) {
+       // makes the guard fail -> deopt -> the recompile-on-storm valve rebakes the
+       // new shape. Saves one memory load per guard on the hot path. Default off.
+       static int bakeShape = WJGETENV("GECKO_WJ_BAKESHAPE") ? 1 : 0;
+-      if (bakeShape) {
++      if (bakeShape && !be.canRestartInPBL) {
+         if (!GetLocal(e, uint32_t(objLocal))) return false;  // obj
+         if (!e.writeOp(Op::I32Load) || !e.writeVarU32(2) ||
+             !e.writeVarU32(shapeOff))
+@@ -5974,7 +5986,7 @@ static bool EmitValue(Encoder& e, WJBackend& be, MInstruction* ins) {
+       // emit a baked multi-shape EmitPropIC (bare shape-compare fast path + helper
+       // fallback, NO deopt) on the real receiver -- a stale/poly/dictionary shape
+       // never deopts. The PropIC self-guards, so losing the GuardShape is sound.
+-      if ((be.forceMega || WJShapeHybrid()) && WJIsShapeGuard(l->object()) &&
++      if (!be.canRestartInPBL && (be.forceMega || WJShapeHybrid()) && WJIsShapeGuard(l->object()) &&
+           WJMegaConvertibleGuard(l->object(), /*allowStores=*/be.forceMega, /*stormProven=*/be.forceMega)) {
+         // Guard removed -> read MUST convert by-name or BAIL (a fixed-slot read
+         // under a removed guard is a correctness bug for a polymorphic receiver).
+@@ -6014,7 +6026,7 @@ static bool EmitValue(Encoder& e, WJBackend& be, MInstruction* ins) {
+     case MDefinition::Opcode::LoadFixedSlotAndUnbox: {
+       MLoadFixedSlotAndUnbox* l = ins->toLoadFixedSlotAndUnbox();
+       // Megamorphic recompile / shape-hybrid (see LoadFixedSlot): self-guarding load.
+-      if ((be.forceMega || WJShapeHybrid()) && WJIsShapeGuard(l->object()) &&
++      if (!be.canRestartInPBL && (be.forceMega || WJShapeHybrid()) && WJIsShapeGuard(l->object()) &&
+           WJMegaConvertibleGuard(l->object(), /*allowStores=*/be.forceMega, /*stormProven=*/be.forceMega)) {
+         // Guard removed -> read MUST convert by-name or BAIL (a fixed-slot read
+         // under a removed guard is a correctness bug for a polymorphic receiver).
+@@ -6043,11 +6055,11 @@ static bool EmitValue(Encoder& e, WJBackend& be, MInstruction* ins) {
+       if (!e.writeOp(Op::LocalSet) || !e.writeVarU32(be.unboxScratch))
+         return false;
+       return EmitUnboxLocal(e, be, be.unboxScratch, l->type(),
+-                            WJSlotFallible(l->type(), l->mode()));
++                            be.canRestartInPBL || WJSlotFallible(l->type(), l->mode()));
+     }
+     case MDefinition::Opcode::LoadDynamicSlotAndUnbox: {
+       MLoadDynamicSlotAndUnbox* l = ins->toLoadDynamicSlotAndUnbox();
+-      if (be.forceMega || WJShapeHybrid()) {
++      if (!be.canRestartInPBL && (be.forceMega || WJShapeHybrid())) {
+         if (jit::MDefinition* gs = WJMegaSlotsGuard(l->slots(), /*allowStores=*/be.forceMega, /*stormProven=*/be.forceMega)) {
+           // The shape guard WILL be passthrough'd (removed -- WJMegaConvertibleGuard
+           // matched). So this read MUST become a self-guarding by-name EmitPropIC;
+@@ -6081,7 +6093,7 @@ static bool EmitValue(Encoder& e, WJBackend& be, MInstruction* ins) {
+       if (!e.writeOp(Op::LocalSet) || !e.writeVarU32(be.unboxScratch))
+         return false;
+       return EmitUnboxLocal(e, be, be.unboxScratch, l->type(),
+-                            WJSlotFallible(l->type(), l->mode()));
++                            be.canRestartInPBL || WJSlotFallible(l->type(), l->mode()));
+     }
+     case MDefinition::Opcode::LoadDynamicSlot: {
+       MLoadDynamicSlot* l = ins->toLoadDynamicSlot();
+@@ -6758,6 +6770,11 @@ static bool EmitValue(Encoder& e, WJBackend& be, MInstruction* ins) {
+       if (!e.writeOp(Op::If) || !e.writeFixedU8(0x40)) return false;
+       if (!EmitDeopt(e, be)) return false;
+       if (!e.writeOp(Op::End)) return false;
++      // Integer boxing would lose the sign of a rounded -0.
++      if (!pushRounded() || !e.writeOp(Op::I64ReinterpretF64) ||
++          !e.writeOp(Op::I64Const) || !e.writeVarS64(INT64_MIN) ||
++          !e.writeOp(Op::I64Eq) || !e.writeOp(Op::If) || !e.writeFixedU8(0x40) ||
++          !EmitDeopt(e, be) || !e.writeOp(Op::End)) return false;
+       // In range: convert the integral rounded value to int32 (exact, no trap).
+       return pushRounded() && e.writeOp(Op::I32TruncF64S);
+     }
+@@ -6798,6 +6815,12 @@ static bool EmitValue(Encoder& e, WJBackend& be, MInstruction* ins) {
+       if (t == MIRType::Value) {
+         int32_t l = be.local(in);
+         if (l < 0) return false;
++        // Keep boxed non-scalars (including objects emulating undefined) in PBL.
++        if (!GetLocal(e, uint32_t(l)) || !e.writeOp(Op::I64Const) ||
++            !e.writeVarS64(32) || !e.writeOp(Op::I64ShrU) || !e.writeOp(Op::I32WrapI64) ||
++            !e.writeOp(Op::I32Const) || !e.writeVarS32(int32_t(TagWord(JSVAL_TYPE_BOOLEAN))) ||
++            !e.writeOp(Op::I32GtU) || !e.writeOp(Op::If) || !e.writeFixedU8(0x40) ||
++            !EmitDeopt(e, be) || !e.writeOp(Op::End)) return false;
+         return EmitValueTruthy(e, be, uint32_t(l)) && e.writeOp(Op::I32Eqz);
+       }
+       return false;
+@@ -12085,6 +12108,17 @@ static bool EmitBlockBody(Encoder& e, WJBackend& be, MBasicBlock* b) {
+   // Remat cache: clear at every block boundary (a value cached on one CF path is not
+   // valid at a merge; conservative + sound).
+   be.rematInvalidate();
++  // Restartable pure loops: every back edge enters the header, so charge the
++  // budget here; exhaustion returns flag 2 and PBL reruns the whole call.
++  if (be.canRestartInPBL && b->isLoopHeader()) {
++    if (!GetLocal(e, be.loopBudgetLocal) || !e.writeOp(Op::I32Eqz) ||
++        !e.writeOp(Op::If) || !e.writeFixedU8(0x40) || !EmitDeoptResume(e, be) ||
++        !e.writeOp(Op::End) || !GetLocal(e, be.loopBudgetLocal) ||
++        !e.writeOp(Op::I32Const) || !e.writeVarS32(1) ||
++        !e.writeOp(Op::I32Sub) || !e.writeOp(Op::LocalSet) ||
++        !e.writeVarU32(be.loopBudgetLocal))
++      return false;
++  }
+   // BLOCKDUMP: print this block's entry offset + its MIR ops (scoped to the fn at
+   // GECKO_WJ_BLOCKDUMP=<lineno>). Localizes which op is in a bisected bad block.
+   if (const char* bd = WJGETENV("GECKO_WJ_BLOCKDUMP")) {
+@@ -13274,6 +13308,321 @@ bool js::wasm::WJEmitTrampoline(Encoder& e) {
+   return e.writeOp(Op::End);
+ }
+ 
++// Only allow object reads in the entry guards for a folded Math intrinsic.
++// No JS calls, stores, allocations or inline frames; loops have a back-edge budget.
++// A guard miss or budget exhaustion can then restart in PBL without replaying
++// any side effects.
++static constexpr int32_t kWJPBLRestartLoopBudget = 1 << 20;
++static bool WJMathGuard(MDefinition* guard) {
++  MDefinition* expected = guard->getOperand(1);
++  if (!expected->isConstant() || expected->type() != MIRType::Object ||
++      !guard->getOperand(0)->isLoadDynamicSlotAndUnbox() || guard->hasDefUses()) {
++    return false;
++  }
++  JSObject* obj = expected->toConstant()->toObjectOrNull();
++  if (!obj || !obj->is<JSFunction>()) return false;
++  JSFunction& fun = obj->as<JSFunction>();
++  if (!fun.isNativeFun() || !fun.hasJitInfo() ||
++      fun.jitInfo()->type() != JSJitInfo::InlinableNative) return false;
++  switch (fun.jitInfo()->inlinableNative) {
++    case InlinableNative::MathAbs:
++    case InlinableNative::MathSqrt:
++    case InlinableNative::MathFloor:
++    case InlinableNative::MathCeil:
++    case InlinableNative::MathTrunc:
++    case InlinableNative::MathMin:
++    case InlinableNative::MathMax:
++    case InlinableNative::MathPow:
++    case InlinableNative::MathImul:
++    case InlinableNative::MathClz32:
++    case InlinableNative::MathFRound:
++    case InlinableNative::MathSin:
++      return true;
++    default:
++      return false;
++  }
++}
++
++// Restart-safe entry read: Parameter(Value) -> fallible Unbox(Object) -> GuardShape
++// (shared PlainObject shape) -> LoadFixedSlot(Value) or LoadFixedSlotAndUnbox(scalar)
++// of an own fixed data slot. Everything sits in the entry block; the Unbox and the
++// GuardShape have exactly one definition use. A boxed load feeds only Return or a
++// fallible scalar Unbox, so no unchecked Value escapes into other ops.
++static bool WJRestartReadFromGuard(MGuardShape* g, MBasicBlock* entry) {
++  auto scalar = [](MIRType t) {
++    return t == MIRType::Int32 || t == MIRType::Double || t == MIRType::Boolean;
++  };
++  MDefinition* load = g->maybeSingleDefUse();
++  if (!load || load->getOperand(0) != g || load->block() != entry ||
++      g->block() != entry) {
++    return false;
++  }
++  size_t slot;
++  if (load->isLoadFixedSlot()) {
++    slot = load->toLoadFixedSlot()->slot();
++    if (load->type() != MIRType::Value) return false;
++    MDefinition* use = load->maybeSingleDefUse();
++    if (!use) return false;
++    if (!use->isReturn()) {
++      if (!use->isUnbox() || use->toUnbox()->input() != load ||
++          use->toUnbox()->mode() != MUnbox::Fallible || !scalar(use->type())) {
++        return false;
++      }
++    }
++  } else if (load->isLoadFixedSlotAndUnbox()) {
++    slot = load->toLoadFixedSlotAndUnbox()->slot();
++    if (load->toLoadFixedSlotAndUnbox()->mode() != MUnbox::Fallible ||
++        !scalar(load->type())) {
++      return false;
++    }
++  } else {
++    return false;
++  }
++  MDefinition* in = g->object();
++  if (!in->isUnbox() || in->type() != MIRType::Object || in->block() != entry ||
++      in->toUnbox()->mode() != MUnbox::Fallible || in->maybeSingleDefUse() != g) {
++    return false;
++  }
++  MDefinition* param = in->toUnbox()->input();
++  if (!param->isParameter() || param->type() != MIRType::Value ||
++      param->block() != entry) {
++    return false;
++  }
++  const MParameter* p = param->toParameter();
++  if (p->index() != MParameter::THIS_SLOT && uint32_t(p->index()) >= kWJMaxArgs) {
++    return false;
++  }
++  js::Shape* shape = g->shape();
++  if (!shape || !shape->isShared() ||
++      shape->getObjectClass() != &js::PlainObject::class_ ||
++      slot >= shape->asShared().numFixedSlots() ||
++      slot >= shape->asShared().slotSpan()) {
++    return false;
++  }
++  for (js::SharedShapePropertyIter<js::NoGC> it(&shape->asShared()); !it.done();
++       it++) {
++    if (it->hasSlot() && it->slot() == slot) return it->isDataProperty();
++  }
++  return false;
++}
++
++static bool WJCanRestartInPBL(MIRGraph& graph) {
++  if (graph.osrBlock()) return false;  // mid-function entry would skip the prologue
++  using Code = MDefinition::Opcode;
++  bool globalGuard = false;
++  bool propRead = false;  // entry property-read chain seen
++  bool stringRead = false;
++  bool mathOp = false;    // MathFunction helper seen
++  auto scalar = [](MIRType t) {
++    return t == MIRType::Int32 || t == MIRType::Double || t == MIRType::Boolean;
++  };
++  for (ReversePostorderIterator b = graph.rpoBegin(); b != graph.rpoEnd(); b++) {
++    if (b->callerResumePoint()) return false;  // inlined frame
++    for (MPhiIterator p = b->phisBegin(); p != b->phisEnd(); p++) {
++      const bool boxed = p->type() == MIRType::Value;
++      if (!boxed && !scalar(p->type())) return false;
++      for (size_t i = 0; i < p->numOperands(); i++) {
++        MDefinition* input = p->getOperand(i);
++        if (input->type() != p->type()) return false;
++        if (!boxed) continue;
++        if (input->op() == Code::Box && scalar(input->getOperand(0)->type())) continue;
++        // A ternary may reuse the original argument after its numeric guard.
++        // Require that guard on entry, before either edge can copy the value.
++        if (input->op() != Code::Parameter || b->isLoopHeader()) return false;
++        MBasicBlock* entry = graph.entryBlock();
++        bool guarded = false;
++        for (MInstructionIterator g = entry->begin(); g != entry->end(); g++) {
++          if (g->op() == Code::Unbox && g->getOperand(0) == input &&
++              scalar(g->type()) && g->toUnbox()->mode() == MUnbox::Fallible &&
++              g->hasDefUses()) {
++            guarded = true;
++            break;
++          }
++        }
++        if (!guarded) return false;
++      }
++    }
++    for (MInstructionIterator it = b->begin(); it != b->end(); it++) {
++      // Dead resume operands are not emitted or read on a full restart.
++      if (it->isConstant() && !it->hasDefUses() &&
++          (it->type() == MIRType::MagicOptimizedOut ||
++           it->type() == MIRType::MagicUninitializedLexical)) {
++        continue;
++      }
++      if (it->type() == MIRType::String) {
++        MDefinition* use = it->maybeSingleDefUse();
++        if (!it->isUnbox() || *b != graph.entryBlock() ||
++            it->toUnbox()->mode() != MUnbox::Fallible ||
++            !it->getOperand(0)->isParameter() ||
++            it->getOperand(0)->type() != MIRType::Value ||
++            !use || !use->isStringLength()) {
++          return false;
++        }
++        stringRead = true;
++        continue;
++      }
++      {
++        MGuardShape* gs = nullptr;
++        if (it->isGuardShape() && it->getOperand(0)->isUnbox()) {
++          gs = it->toGuardShape();
++        } else if (it->isLoadFixedSlot() || it->isLoadFixedSlotAndUnbox()) {
++          if (!it->getOperand(0)->isGuardShape()) return false;
++          gs = it->getOperand(0)->toGuardShape();
++        } else if (it->isUnbox() && it->type() == MIRType::Object) {
++          MDefinition* use = it->maybeSingleDefUse();
++          if (!use || !use->isGuardShape()) return false;
++          gs = use->toGuardShape();
++        }
++        if (gs) {
++          if (*b != graph.entryBlock() ||
++              !WJRestartReadFromGuard(gs, graph.entryBlock())) {
++            return false;
++          }
++          propRead = true;
++          continue;
++        }
++      }
++      // `return {}`：分配后紧接 Box 和 Return，期间没有 GC 或重跑点。
++      if (it->isNewObject() && *b == graph.entryBlock()) {
++        MInstructionIterator box = it;
++        box++;
++        if (box == b->end() || !box->isBox() || box->getOperand(0) != *it ||
++            it->maybeSingleDefUse() != *box) {
++          return false;
++        }
++        MInstructionIterator ret = box;
++        ret++;
++        if (ret == b->end() || !ret->isReturn() || ret->getOperand(0) != *box ||
++            box->maybeSingleDefUse() != *ret) {
++          return false;
++        }
++        continue;
++      }
++      if (it->type() == MIRType::Object || it->type() == MIRType::Slots) {
++        if (!globalGuard || *b != graph.entryBlock()) return false;
++        MDefinition* use = it->maybeSingleDefUse();
++        switch (it->op()) {
++          case Code::Constant: {
++            JSObject* obj = it->toConstant()->toObjectOrNull();
++            if (!obj || !use || !(use->isGuardSpecificFunction() ||
++                (obj->is<GlobalObject>() && use->isSlots()))) return false;
++            break;
++          }
++          case Code::Slots:
++            if (!use || !use->isLoadDynamicSlotAndUnbox() ||
++                !(it->getOperand(0)->isConstant() || it->getOperand(0)->isGuardShape())) return false;
++            break;
++          case Code::LoadDynamicSlotAndUnbox:
++            if (!use || !it->getOperand(0)->isSlots() ||
++                !(it->getOperand(0)->getOperand(0)->isConstant()
++                      ? use->isGuardShape() : use->isGuardSpecificFunction())) return false;
++            break;
++          case Code::GuardShape:
++            if (!use || !use->isSlots() || !it->getOperand(0)->isLoadDynamicSlotAndUnbox()) return false;
++            break;
++          case Code::GuardSpecificFunction:
++            if (!WJMathGuard(*it)) return false;
++            break;
++          default:
++            return false;
++        }
++        continue;
++      }
++      if (it->type() == MIRType::Float32 && it->isToFloat32()) {
++        MDefinition* use = it->maybeSingleDefUse();
++        if (!use || !use->isToDouble()) return false;
++        continue;
++      }
++      switch (it->type()) {
++        case MIRType::None:
++        case MIRType::Value:
++        case MIRType::Undefined:
++        case MIRType::Null:
++        case MIRType::Boolean:
++        case MIRType::Int32:
++        case MIRType::Double:
++          break;
++        default:
++          return false;
++      }
++      switch (it->op()) {
++        case Code::Start:
++        case Code::CheckOverRecursed:
++        case Code::InterruptCheck:  // replaced by the loop budget
++        case Code::Parameter:
++        case Code::Constant:
++        case Code::Box:
++        case Code::Unbox:
++        case Code::ToDouble:
++        case Code::LimitedTruncate:
++        case Code::Add:
++        case Code::Sub:
++        case Code::Mul:
++          break;
++        // Range analysis can fold >>> 0 into these ops; the emitter uses signed i32.
++        case Code::Div:
++          if (it->toDiv()->isUnsigned()) return false;
++          break;
++        case Code::Mod:
++          if (it->type() != MIRType::Int32 || it->toMod()->isUnsigned()) return false;
++          break;
++        case Code::GuardGlobalGeneration:
++          if (*b != graph.entryBlock()) return false;
++          globalGuard = true;
++          break;
++        case Code::StringLength:
++          if (it->getOperand(0)->type() != MIRType::String) return false;
++          break;
++        case Code::MathFunction:
++          if (it->getOperand(0)->type() != MIRType::Double) return false;
++          mathOp = true;
++          break;
++        case Code::Abs:
++        case Code::Sqrt:
++        case Code::Floor:
++        case Code::Ceil:
++        case Code::Trunc:
++        case Code::MinMax:
++        case Code::Clz:
++        case Code::Not:
++        case Code::BitNot:
++        case Code::BitAnd:
++        case Code::BitOr:
++        case Code::BitXor:
++        case Code::Lsh:
++        case Code::Rsh:
++        case Code::Ursh:
++        case Code::Goto:
++        case Code::Return:
++          break;
++        case Code::Compare: {
++          MCompare::CompareType ct = it->toCompare()->compareType();
++          MIRType want = ct == MCompare::Compare_Int32    ? MIRType::Int32
++                         : ct == MCompare::Compare_Double ? MIRType::Double
++                                                          : MIRType::None;
++          if (want == MIRType::None || it->getOperand(0)->type() != want ||
++              it->getOperand(1)->type() != want) {
++            return false;
++          }
++          break;
++        }
++        case Code::TableSwitch:
++          if (it->getOperand(0)->type() != MIRType::Int32) return false;
++          break;
++        case Code::Test: {
++          MIRType t = it->getOperand(0)->type();
++          if (t != MIRType::Boolean && t != MIRType::Int32) return false;
++          break;
++        }
++        default:
++          return false;
++      }
++    }
++  }
++  // 不让新增的直接读取依赖 helper 调用期间的 GC 根追踪。
++  return !((propRead || stringRead) && (globalGuard || mathOp));
++}
++
+ bool js::wasm::WJEmitBody(MIRGenerator& mir, MIRGraph& graph, uint32_t nargs,
+                           bool useThis, WarpSnapshot* snapshot, Encoder& e) {
+   const uint8_t kVoid = 0x40;
+@@ -13282,6 +13631,12 @@ bool js::wasm::WJEmitBody(MIRGenerator& mir, MIRGraph& graph, uint32_t nargs,
+     js::wasm::gWJBailLine = brs ? brs->lineno() : 0;
+     js::wasm::gWJBailReason = "unknown";
+   }
++  WJBackend be;
++  be.canRestartInPBL = !kWJEHABI && WJCanRestartInPBL(graph);
++  if (!be.canRestartInPBL) {
++    js::wasm::gWJBailReason = "non-scalar-leaf";
++    return false;
++  }
+   // Bisection: GECKO_WJ_BAILLINE=<n[,n...]> bails (stays PBL) any function defined
+   // at one of those source lines. Used to find which function's JIT codegen is
+   // wrong (e.g. navier advect/project miscompute exposed by the number-unbox).
+@@ -13560,7 +13915,6 @@ bool js::wasm::WJEmitBody(MIRGenerator& mir, MIRGraph& graph, uint32_t nargs,
+   gWJHadAlwaysBails = false;  // set true if any block is emitted as alwaysBails deopt
+   gWJEmitShapeDeopts = 0;
+   gWJEmitTotalDeopts = 0;
+-  WJBackend be;
+   be.info = &mir.outerInfo();
+   be.snapshot = snapshot;
+   // Params: 0 = scratch-base (f64); EHABI also 1 = callee (i64); then this (i64) and
+@@ -13596,6 +13950,7 @@ bool js::wasm::WJEmitBody(MIRGenerator& mir, MIRGraph& graph, uint32_t nargs,
+   be.rootBaseLocal = uint32_t(be.reserve(uint8_t(TypeCode::I32)));    // GC-root spill base addr
+   be.savedDepthLocal = uint32_t(be.reserve(uint8_t(TypeCode::I32)));  // gWJJitDepth at entry
+   be.actualArgcLocal = uint32_t(be.reserve(uint8_t(TypeCode::I32)));  // actual argc snapshot (ArgumentsLength)
++  be.loopBudgetLocal = uint32_t(be.reserve(uint8_t(TypeCode::I32)));  // restartable loop budget
+ 
+   // Leaf-skip for the recursion guard: a function with NO call can't recurse, so
+   // it never needs the per-entry depth check (this is what makes the guard cheap --
+@@ -13878,6 +14233,10 @@ bool js::wasm::WJEmitBody(MIRGenerator& mir, MIRGraph& graph, uint32_t nargs,
+         !e.writeOp(Op::LocalSet) || !e.writeVarU32(be.envLocal))
+       return false;
+   }
++  if (be.canRestartInPBL &&
++      (!e.writeOp(Op::I32Const) || !e.writeVarS32(kWJPBLRestartLoopBudget) ||
++       !e.writeOp(Op::LocalSet) || !e.writeVarU32(be.loopBudgetLocal)))
++    return false;
+   // Prologue: actualArgcLocal = gWJCallArgc (this invocation's actual arg count).
+   // Snapshotted right after env, BEFORE any nested call can overwrite the global --
+   // exactly the same invariant as gWJCurrentEnv. The caller (entry trampoline, fast
+@@ -14124,8 +14483,8 @@ bool js::wasm::WJEmitBody(MIRGenerator& mir, MIRGraph& graph, uint32_t nargs,
+   // wins splay/gbemu/earley (the targets) + richards 10x; raytrace/crypto prefer
+   // mega and can opt in. GECKO_WJ_FORCEMEGA = always on; GECKO_WJ_MEGAVALVE =
+   // storm-triggered per-function (now crash-free; crypto 1240, deltablue 283).
+-  be.forceMega = WJGETENV("GECKO_WJ_FORCEMEGA") ||
+-                 (WJGETENV("GECKO_WJ_MEGAVALVE") && js::wasm::gWJForceMega);
++  be.forceMega = !be.canRestartInPBL && (WJGETENV("GECKO_WJ_FORCEMEGA") ||
++                 (WJGETENV("GECKO_WJ_MEGAVALVE") && js::wasm::gWJForceMega));
+   // GECKO_WJ_REMATCACHE: DISPROVEN (2026-06-27). Caching re-derived Unbox/GuardShape
+   // pointers in locals to "avoid rematerialization" REGRESSES splay ~42% (266 vs 470)
+   // -- TurboFan (V8, --no-liftoff) ALREADY CSEs the on-stack re-derivation optimally;
+@@ -14215,7 +14574,7 @@ bool js::wasm::WJEmitBody(MIRGenerator& mir, MIRGraph& graph, uint32_t nargs,
+   // load (the slot->def map differs per loop head). gWJResumeVals layout: f=0 frame,
+   // order this/args/locals (matches EmitDeoptResumeInline's spill). Cleared after.
+   static int osrEnabled = WJGETENV("GECKO_WJ_OSR") ? 1 : 0;
+-  if (osrEnabled) {
++  if (osrEnabled && !be.canRestartInPBL) {
+     uintptr_t activeAddr = uintptr_t(static_cast<void*>(&gWJOsrActive));
+     uintptr_t blockAddr = uintptr_t(static_cast<void*>(&gWJOsrBlock));
+     if (!e.writeOp(Op::I32Const) || !e.writeVarS32(int32_t(activeAddr)) ||
+diff --git a/js/src/wasm/WasmJitRuntime.cpp b/js/src/wasm/WasmJitRuntime.cpp
+index 3d1c31dcfb..deaab3f701 100644
+--- a/js/src/wasm/WasmJitRuntime.cpp
++++ b/js/src/wasm/WasmJitRuntime.cpp
+@@ -70,6 +70,7 @@
+ #include "vm/Interpreter-inl.h"  // js::CheckPrivateFieldOperation (CheckPrivateFieldCache)
+ #include "vm/BoundFunctionObject.h"  // js::BoundFunctionObject::createWithTemplate (NewBoundFunction)
+ 
++#include "gc/StableCellHasher-inl.h"
+ #include "vm/NativeObject-inl.h"
+ #include "vm/ObjectOperations-inl.h"  // js::GetProperty(obj,receiver,id) (WJH_GETPROPSUPER)
+ #include "vm/AsyncFunction.h"  // js::AsyncFunctionResolve (WJH_ASYNCRESOLVE)
+@@ -392,7 +393,15 @@ uintptr_t js::wasm::WJInternShape(uintptr_t shapeBits) {
+ 
+ namespace {
+ 
++// The host table, scratch slots and compiler caches are process globals.
++// Worker runtimes must neither use them nor trace another runtime's cells.
++static bool WJOnMainRuntime() {
++  JSContext* cx = js::TlsContext.get();
++  return cx && cx->runtime()->isMainRuntime();
++}
++
+ struct WJEntry {
++  uint64_t scriptId = 0;  // A raw script address can be reused after GC.
+   enum class State : uint8_t { Cold, Compiled, Failed };
+   State state = State::Cold;
+   int handle = -1;
+@@ -469,10 +478,15 @@ static WJEntry& EntryFor(JSScript* script) {
+   static JSScript* sECScript[1u << kECBits] = {};
+   static WJEntry* sECEntry[1u << kECBits] = {};
+   uint32_t h = uint32_t(uintptr_t(script) >> 3) & kECMask;
+-  if (sECScript[h] == script && sECEntry[h]) return *sECEntry[h];
+-  WJEntry& e = (*gEntries)[script];
+-  sECScript[h] = script;
+-  sECEntry[h] = &e;
++  if (sECScript[h] != script || !sECEntry[h]) {
++    sECScript[h] = script;
++    sECEntry[h] = &(*gEntries)[script];
++  }
++  WJEntry& e = *sECEntry[h];
++  uint64_t id;
++  if (e.scriptId && (!gc::MaybeGetUniqueId(script, &id) || id != e.scriptId)) {
++    e = WJEntry{};
++  }
+   return e;
+ }
+ 
+@@ -621,6 +635,7 @@ void js::wasm::WJStatsJSON(char* buf, size_t n) {
+ }
+ 
+ void js::wasm::WasmJitInvalidateAll(const char* reason) {
++  if (!WJOnMainRuntime()) return;
+   uint32_t n = 0;
+   if (gEntries) {
+     for (auto& kv : *gEntries) {
+@@ -654,6 +669,7 @@ void js::wasm::WasmJitInvalidateAll(const char* reason) {
+ // (the compile allocates; a GC with no valid exitFP leaves PBL frames
+ // untraced). Mirrors WasmJitObserveCall's head checks; one hash lookup.
+ int js::wasm::WasmJitPreCall(JSScript* script) {
++  if (!WJOnMainRuntime()) return 0;
+   static int sEnabled = -1;
+   if (sEnabled < 0) sEnabled = getenv("GECKO_NOWASMJIT") ? 0 : 1;
+   if (!sEnabled) return 0;
+@@ -674,6 +690,7 @@ int js::wasm::WasmJitPreCall(JSScript* script) {
+ }
+ 
+ bool js::wasm::WasmJitObserveCall(JSScript* script) {
++  if (!WJOnMainRuntime()) return false;
+   static int sEnabled = -1;
+   if (sEnabled < 0) sEnabled = getenv("GECKO_NOWASMJIT") ? 0 : 1;
+   if (!sEnabled) return false;
+@@ -839,6 +856,12 @@ bool js::wasm::WasmJitObserveCall(JSScript* script) {
+ 
+   JSContext* cx = js::TlsContext.get();
+   if (!cx) return false;
++  if (script->function()->isGeneratorOrAsync() || script->needsArgsObj() ||
++      script->function()->nargs() > kWJMaxArgs ||
++      !gc::GetOrCreateUniqueId(script, &e.scriptId)) {
++    e.state = WJEntry::State::Failed;
++    return false;
++  }
+   uint32_t nargs = 0, nlocals = 0;
+   // Preferred shared-table slot: reuse the prior slot on a deopt-storm recompile
+   // (callers' call ICs cache funPtr->slot; funPtr is unchanged, so the new module
+@@ -942,6 +965,7 @@ bool js::wasm::WasmJitObserveCall(JSScript* script) {
+     if (!noPermBail && reason) {
+       if (strcmp(reason, "reloop-bail") == 0 ||
+           strcmp(reason, "too-many-args") == 0 ||
++          strcmp(reason, "non-scalar-leaf") == 0 ||
+           strcmp(reason, "trycatch") == 0) {
+         cap = 1;
+       } else if (strcmp(reason, "host-compile-reject") == 0) {
+@@ -995,6 +1019,7 @@ bool js::wasm::WasmJitObserveCall(JSScript* script) {
+ // compile path instead of re-deferring. Bounded per-call by GECKO_WJ_DRAINBUDGET
+ // (0 = all) so a huge backlog doesn't stall one idle slot.
+ void js::wasm::WasmJitDrainDeferred() {
++  if (!WJOnMainRuntime()) return;
+   if (gWJDeferQueue.empty() || gWJDrainingNow) return;
+   static uint32_t budget = 0xffffffffu;
+   if (budget == 0xffffffffu) {
+@@ -1041,6 +1066,7 @@ static int valveReturnEarly(uint64_t* retBits) {
+ int js::wasm::WasmJitRunCall(JSScript* script, uint64_t thisBits,
+                              const JS::Value* argv, uint32_t argc,
+                              JSObject* envChain, uint64_t* retBits) {
++  if (!WJOnMainRuntime()) return 0;
+   if (gWJVerifyReentry) return 0;  // verifier re-run: force PBL
+   if (!gEntries) return 0;
+   // Last-lookup cache: hot functions are entered repeatedly with the same script,
+@@ -1119,6 +1145,11 @@ int js::wasm::WasmJitRunCall(JSScript* script, uint64_t thisBits,
+     }
+     return 0;
+   }
++  uint64_t scriptId;
++  if (!gc::MaybeGetUniqueId(script, &scriptId) || scriptId != e.scriptId) {
++    e = WJEntry{};
++    return 0;
++  }
+   if (argc < e.nargs) {
+     if (pblWho) {
+       static uint64_t uf = 0;
+@@ -1145,6 +1176,12 @@ int js::wasm::WasmJitRunCall(JSScript* script, uint64_t thisBits,
+     gWJScratch[i] = JS::UndefinedValue().asRawBits();
+   }
+   gWJScratch[js::wasm::kWJThisSlot] = thisBits;
++  // These global roots must not retain the last receiver/args across tasks.
++  auto clearScratch = mozilla::MakeScopeExit([] {
++    std::fill_n(gWJScratch, kWJMaxArgs, JS::UndefinedValue().asRawBits());
++    gWJScratch[kWJThisSlot] = gWJScratch[kWJResultSlot] =
++        JS::UndefinedValue().asRawBits();
++  });
+ 
+   // Mutation verifier (GECKO_WJ_VERIFYMUT): snapshot this/arg object slots BEFORE
+   // the wasm runs, so we can later compare the wasm's mutations against a PBL
+@@ -5165,6 +5202,7 @@ static inline void WJDbgLogRoot(JSTracer* trc, const char* cat, uint32_t idx,
+ }
+ 
+ extern "C" EMSCRIPTEN_KEEPALIVE void WJTraceRoots(JSTracer* trc, void*) {
++  if (!trc->runtime()->isMainRuntime()) return;
+   static int rootLogM = getenv("GECKO_WJ_ROOTLOG") ? 1 : 0;
+   if (rootLogM && trc->kind() != JS::TracerKind::Marking)
+     fprintf(stderr, "[wjrootlog] === WJTraceRoots START (resumeActive=%d sp=%u) ===\n",
+diff --git a/js/xpconnect/src/XPCJSContext.cpp b/js/xpconnect/src/XPCJSContext.cpp
+index 6698b86bda..4d3b6153ae 100644
+--- a/js/xpconnect/src/XPCJSContext.cpp
++++ b/js/xpconnect/src/XPCJSContext.cpp
+@@ -5,6 +5,9 @@
+ /* Per JSContext object */
+ 
+ #include "mozilla/UniquePtr.h"
++#ifdef __EMSCRIPTEN__
++#  include <emscripten/stack.h>
++#endif
+ 
+ #include "xpcprivate.h"
+ #include "xpcpublic.h"
+@@ -1294,7 +1297,13 @@ nsresult XPCJSContext::Initialize() {
+   // Set maximum stack size for different configurations. This value is then
+   // capped below because huge stacks are not web-compatible.
+ 
+-#if defined(XP_MACOSX) || defined(DARWIN)
++#if defined(__EMSCRIPTEN__)
++  // 便携解释器的嵌套调用会占用线性栈；保留一半给宿主，并遵守下方 Gecko 上限。
++  const size_t stackBytes = emscripten_stack_get_base() - emscripten_stack_get_end();
++  const size_t kUncappedStackQuota =
++      std::max(kDefaultStackQuota, std::min(stackBytes / 2, size_t(2 * 1024 * 1024)));
++  const size_t kTrustedScriptBuffer = sizeof(size_t) * 12800;
++#elif defined(XP_MACOSX) || defined(DARWIN)
+   // MacOS has a gargantuan default stack size of 8MB. Go wild with 7MB,
+   // and give trusted script 180k extra. The stack is huge on mac anyway.
+   const size_t kUncappedStackQuota = 7 * 1024 * 1024;
+diff --git a/widget/headless/HeadlessClipboard.cpp b/widget/headless/HeadlessClipboard.cpp
+index 205283ce31..83db9ddca0 100644
+--- a/widget/headless/HeadlessClipboard.cpp
++++ b/widget/headless/HeadlessClipboard.cpp
+@@ -9,6 +9,12 @@
+ #include "nsCOMPtr.h"
+ #if defined(__EMSCRIPTEN__)
+ #  include <emscripten.h>
++#  include "imgIContainer.h"
++#  include "imgITools.h"
++#  include "nsIInputStream.h"
++#  include "nsServiceManagerUtils.h"
++#  include "nsStreamUtils.h"
++#  include "nsStringStream.h"
+ #endif
+ 
+ namespace mozilla::widget {
+@@ -78,11 +84,55 @@ HeadlessClipboard::SetNativeClipboardData(nsITransferable* aTransferable,
+   }
+ 
+ #if defined(__EMSCRIPTEN__)
+-  // Mirror copies/cuts out to the real system clipboard. The engine is otherwise
+-  // process-local; writeText (fire-and-forget on the main thread) makes editor
+-  // copy/cut land on navigator.clipboard so other apps can paste it. Only the
+-  // global clipboard -- not the selection/find caches -- maps to the OS clipboard.
+-  if (aWhichClipboard == nsIClipboard::kGlobalClipboard && clipboard->HasText()) {
++  if (aWhichClipboard != nsIClipboard::kGlobalClipboard ||
++      flavors.Contains("application/x-gecko-host-paste"_ns)) {
++    return NS_OK;
++  }
++
++  // Host imports supply a PNG stream; Gecko copies supply an imgIContainer.
++  // Never echo an import or replace a copied image with its URL.
++  const bool imported = flavors.Contains(kPNGImageMime ""_ns);
++  if (imported || flavors.Contains(kNativeImageMime ""_ns)) {
++    nsCOMPtr<nsISupports> data;
++    rv = aTransferable->GetTransferData(
++        imported ? kPNGImageMime : kNativeImageMime, getter_AddRefs(data));
++    NS_ENSURE_SUCCESS(rv, rv);
++    nsCOMPtr<nsIInputStream> stream;
++    if (imported) {
++      stream = do_QueryInterface(data);
++    } else {
++      nsCOMPtr<imgIContainer> image = do_QueryInterface(data);
++      nsCOMPtr<imgITools> tools = do_GetService("@mozilla.org/image/tools;1");
++      NS_ENSURE_TRUE(image && tools, NS_ERROR_FAILURE);
++      rv = tools->EncodeImage(image, kPNGImageMime ""_ns, EmptyString(),
++                              getter_AddRefs(stream));
++      NS_ENSURE_SUCCESS(rv, rv);
++    }
++    NS_ENSURE_TRUE(stream, NS_ERROR_FAILURE);
++    nsCString png;
++    rv = NS_ConsumeStream(stream, UINT32_MAX, png);
++    NS_ENSURE_SUCCESS(rv, rv);
++    NS_ENSURE_TRUE(!png.IsEmpty(), NS_ERROR_FAILURE);
++    clipboard->SetPNG(std::move(png));
++    if (!imported) {
++      MAIN_THREAD_EM_ASM(
++          {
++            try {
++              const bytes = HEAPU8.slice($0, $0 + $1);
++              const send = Module['onClipboardPNG'];
++              if (send) {
++                Promise.resolve(send(bytes)).catch(console.warn);
++              } else if (navigator.clipboard && navigator.clipboard.write &&
++                         typeof ClipboardItem !== 'undefined') {
++                const blob = new Blob([bytes], {type: 'image/png'});
++                navigator.clipboard.write([new ClipboardItem({'image/png': blob})])
++                    .catch(console.warn);
++              }
++            } catch (e) { console.warn(e); }
++          },
++          clipboard->GetPNG().get(), clipboard->GetPNG().Length());
++    }
++  } else if (clipboard->HasText()) {
+     NS_ConvertUTF16toUTF8 utf8(clipboard->GetText());
+     MAIN_THREAD_EM_ASM(
+         {
+@@ -109,6 +159,22 @@ HeadlessClipboard::GetNativeClipboardData(const nsACString& aFlavor,
+   auto& clipboard = mClipboards[aWhichClipboard];
+   MOZ_ASSERT(clipboard);
+ 
++#if defined(__EMSCRIPTEN__)
++  if (aFlavor.EqualsLiteral(kPNGImageMime) && clipboard->HasPNG()) {
++    if (aThreshold && clipboard->GetPNG().Length() > aThreshold) {
++      return mozilla::Err(NS_ERROR_CLIPBOARD_TOO_BIG);
++    }
++    // Each paste consumes its stream, not the stored PNG.
++    nsCOMPtr<nsIInputStream> stream;
++    nsresult rv = NS_NewCStringInputStream(getter_AddRefs(stream),
++                                           clipboard->GetPNG());
++    if (NS_FAILED(rv)) {
++      return mozilla::Err(rv);
++    }
++    return nsCOMPtr<nsISupports>(std::move(stream));
++  }
++#endif
++
+   if (!aFlavor.EqualsLiteral(kTextMime) && !aFlavor.EqualsLiteral(kHTMLMime)) {
+     return nsCOMPtr<nsISupports>{};
+   }
+@@ -167,6 +233,7 @@ HeadlessClipboard::HasNativeClipboardDataMatchingFlavors(
+   // Retrieve the union of all aHasType in aFlavorList
+   for (auto& flavor : aFlavorList) {
+     if ((flavor.EqualsLiteral(kTextMime) && clipboard->HasText()) ||
++        (flavor.EqualsLiteral(kPNGImageMime) && clipboard->HasPNG()) ||
+         (flavor.EqualsLiteral(kHTMLMime) && clipboard->HasHTML())) {
+       return true;
+     }
+diff --git a/widget/headless/HeadlessClipboardData.cpp b/widget/headless/HeadlessClipboardData.cpp
+index 8a10488403..a11a4b5329 100644
+--- a/widget/headless/HeadlessClipboardData.cpp
++++ b/widget/headless/HeadlessClipboardData.cpp
+@@ -29,6 +29,7 @@ int32_t HeadlessClipboardData::GetChangeCount() const { return mChangeCount; }
+ void HeadlessClipboardData::Clear() {
+   mPlain.SetIsVoid(true);
+   mHTML.SetIsVoid(true);
++  mPNG.Truncate();
+   mChangeCount++;
+ }
+ 
+diff --git a/widget/headless/HeadlessClipboardData.h b/widget/headless/HeadlessClipboardData.h
+index b948cd1065..9f98ecb4be 100644
+--- a/widget/headless/HeadlessClipboardData.h
++++ b/widget/headless/HeadlessClipboardData.h
+@@ -25,6 +25,13 @@ class HeadlessClipboardData final {
+   bool HasHTML() const;
+   const nsAString& GetHTML() const;
+ 
++  void SetPNG(nsCString&& aPNG) {
++    mPNG = std::move(aPNG);
++    mChangeCount++;
++  }
++  bool HasPNG() const { return !mPNG.IsEmpty(); }
++  const nsCString& GetPNG() const { return mPNG; }
++
+   int32_t GetChangeCount() const;
+ 
+   // For other APIs
+@@ -33,6 +40,7 @@ class HeadlessClipboardData final {
+  private:
+   nsString mPlain;
+   nsString mHTML;
++  nsCString mPNG;
+ 
+   int32_t mChangeCount = 0;
+ };

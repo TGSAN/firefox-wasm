@@ -1,0 +1,71 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>运行中</title>
+<body>
+<script>
+// 在内容页按 #branch、#merge、#loop、#double、#budget、#nested 或 #write 单独跑，便于核对 JIT 计数。
+function branch(x) { if (x < 0) return 7 - x; return x + 2; }
+function merge(x) { const y = x < 5 ? x + 3 : x - 2; return y * 2; }
+function loop(n) { let sum = 0; for (let i = 0; i < n; ++i) sum += i; return sum; }
+function decimal(x) { return x < 0.5 ? x : 3.75; }
+function budget(n) { let y = 0; for (let i = 0; i < n; ++i) y ^= i; return y; }
+function nested(n) {
+  let sum = 0;
+  for (let i = 0; i < n; ++i) {
+    for (let j = 0; j < i; ++j) ++sum;
+  }
+  return sum;
+}
+function write(obj) { return ++obj.count; }
+const state = {count: 0};
+const mode = location.hash.slice(1) || 'branch';
+const fn = {branch, merge, loop, budget, nested, write, double: decimal}[mode];
+function check(x, expected) {
+  const actual = fn(x);
+  if (!Object.is(actual, expected)) throw new Error(`${x}: ${actual} != ${expected}`);
+}
+try {
+  for (let i = 0; i < 40000; ++i) {
+    const x = (i & 63) - 16;
+    switch (mode) {
+      case 'write': check(state, i + 1); break;
+      case 'nested': check(x, x > 0 ? x * (x - 1) / 2 : 0); break;
+      case 'budget': {
+        const n = i & 31;
+        check(n, [0, n - 1, 1, n][n & 3]);
+        break;
+      }
+      case 'branch': check(x, x < 0 ? 7 - x : x + 2); break;
+      case 'merge': check(x, x < 5 ? 2 * x + 6 : 2 * x - 4); break;
+      case 'loop': check(x, x > 0 ? x * (x - 1) / 2 : 0); break;
+      case 'double': check(x + 0.5, x < 0 ? x + 0.5 : 3.75); break;
+      default: throw new Error(mode);
+    }
+  }
+  // 位运算不溢出，长循环仅应因预算退出。
+  if (mode === 'budget') {
+    check(1048574, 1);
+    if (location.search !== '?short') check(2000002, 1);
+  }
+  if (mode === 'loop') check(2000000, 1999999000000);
+  if (mode === 'double') {
+    check(-0, -0); check(NaN, 3.75); check(-Infinity, -Infinity); check(Infinity, 3.75);
+    let reads = 0;
+    const obj = {valueOf() { ++reads; return 0.25; }};
+    check(obj, obj);
+    if (reads !== 1) throw new Error(`转换次数：${reads}`);
+  }
+  if (mode === 'branch') {
+    check(2147483647, 2147483649); check(-2147483648, 2147483655);
+    let reads = 0;
+    check({valueOf() { ++reads; return -3; }}, 10);
+    if (reads !== 2) throw new Error(`转换次数：${reads}`);
+  }
+  document.title = `PASS ${mode}`;
+} catch (e) {
+  document.title = `FAIL ${e.message}`;
+  throw e;
+} finally {
+  document.body.textContent = document.title;
+}
+</script>

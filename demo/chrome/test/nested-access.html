@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>未完成</title>
+<body>
+<script>
+// 在引擎内容页执行，不能用宿主 Node 的栈代替。RC3 在有限嵌套时提前报错。
+let node = { value: 0 };
+for (let i = 0; i < 232; ++i) {
+  const prev = node;
+  node = new Proxy({}, { get() { return prev.value + 1; } });
+}
+try {
+  const value = node.value;
+  if (value !== 232) throw new Error(`读取结果错误：${value}`);
+  document.title = `PASS ${value}`;
+} catch (error) {
+  document.title = `FAIL ${error.message}`;
+  throw error;
+} finally {
+  document.body.textContent = document.title;
+}
+</script>

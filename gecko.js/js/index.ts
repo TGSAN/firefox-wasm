@@ -295,6 +295,12 @@ export class Gecko {
         print(t);
       },
       printErr,
+      onClipboardPNG: (bytes: Uint8Array<ArrayBuffer>) => {
+        const host = this.canvas.ownerDocument.defaultView;
+        if (!host?.navigator.clipboard?.write || !host.ClipboardItem) return;
+        const png = new host.Blob([bytes], { type: 'image/png' });
+        return host.navigator.clipboard.write([new host.ClipboardItem({ 'image/png': png })]);
+      },
       onAbort: (w: unknown) => printErr('[libxul] abort: ' + w),
       preRun: [(m: GeckoModule) => {
         // Mount selection (done in xul_init, gated on these ENV vars since the JS
@@ -383,7 +389,7 @@ export class Gecko {
 
     this.mod = await createGecko(moduleOpts);
     await ready;
-    this.cmd = this.mod._xul_cmd_ptr();
+    this.cmd = this.mod._xul_cmd_ptr() >>> 0; // heap > 2GB: pointers are unsigned
 
     if (this.opts.forwardInput !== false) this.attachInput();
     this.startPaintLoop();
@@ -483,7 +489,7 @@ export class Gecko {
   private async runCmd(item: Cmd): Promise<number | string | null> {
     const m = this.mod!;
     const i32 = () => m.HEAP32, u8 = () => m.HEAPU8;
-    const set = (off: number, v: number) => { i32()[(this.cmd + off) >> 2] = v | 0; };
+    const set = (off: number, v: number) => { i32()[(this.cmd + off) >>> 2] = v | 0; };
     const width = this.W, height = this.H;
     set(W, width); set(H, height);
     set(OP, item.op);
@@ -507,29 +513,29 @@ export class Gecko {
       const n = Math.min(kb.length, 63);
       u8().set(kb.subarray(0, n), this.cmd + KEYVAL); u8()[this.cmd + KEYVAL + n] = 0;
     }
-    Atomics.store(i32(), (this.cmd + ST) >> 2, 1);
+    Atomics.store(i32(), (this.cmd + ST) >>> 2, 1);
     // Wake the engine thread immediately: it sleeps (emscripten_futex_wait) on this
     // word when idle instead of busy-polling, so the command is picked up at once.
-    Atomics.notify(i32(), (this.cmd + ST) >> 2, 1);
+    Atomics.notify(i32(), (this.cmd + ST) >>> 2, 1);
     const start = performance.now();
     let st = 1;
     while (performance.now() - start < 120000) {
-      st = Atomics.load(i32(), (this.cmd + ST) >> 2);
+      st = Atomics.load(i32(), (this.cmd + ST) >>> 2);
       if (st === 3 || st === -1) break;
       await new Promise((r) => setTimeout(r, item.op === OP_LOAD ? 20 : 4));
     }
     if (st !== 3) return null;
     if (item.op === OP_SET_DPR) return 0;
     if (item.op >= 5 && item.op <= 8) {
-      const resPtr = i32()[(this.cmd + RES) >> 2], len = i32()[(this.cmd + LEN) >> 2];
-      return (resPtr && len)
-        ? this.dec.decode(new Uint8Array(u8().subarray(resPtr, resPtr + len)))
-        : '';
+      const resPtr = i32()[(this.cmd + RES) >>> 2] >>> 0, len = i32()[(this.cmd + LEN) >>> 2] >>> 0;
+      if (!resPtr || !len) return '';
+      if (resPtr + len > u8().length) return null;
+      return this.dec.decode(new Uint8Array(u8().subarray(resPtr, resPtr + len)));
     }
     // 命令等待期间可能已调整画布大小；旧帧不能按新行宽绘制，即使总像素数相同。
     const n = width === this.W && height === this.H ? this.blit() : 0;
     if (item.op === OP_MOUSE) {
-      const ck = i32()[(this.cmd + CURSOR) >> 2];
+      const ck = i32()[(this.cmd + CURSOR) >>> 2];
       this.canvas.style.cursor = CURSORS[ck] || 'auto';
     }
     return n;
@@ -539,7 +545,7 @@ export class Gecko {
   private blit(): number {
     const m = this.mod!;
     const i32 = m.HEAP32, u8 = m.HEAPU8;
-    const resPtr = i32[(this.cmd + RES) >> 2], len = i32[(this.cmd + LEN) >> 2];
+    const resPtr = i32[(this.cmd + RES) >>> 2] >>> 0, len = i32[(this.cmd + LEN) >>> 2] >>> 0;
     if (resPtr && len !== this.W * this.H * 4) return 0;
     // GPU mode: WebRender already presented the main scene to #glout; the result
     // buffer (if any) is the popup overlay. Draw it on the 2D overlay above #glout.
@@ -782,39 +788,83 @@ export class Gecko {
       charCode: e.key.length === 1 ? e.key.codePointAt(0)! : 0,
       modifiers: this.mods(e),
     });
-    on('keydown', (e) => {
-      // Paste needs the real system clipboard, which is async (navigator.clipboard
-      // .readText) while the engine's paste is synchronous. So intercept Ctrl/Cmd+V,
-      // read the clipboard, push it into the engine's clipboard, THEN forward the
-      // key so the engine pastes natively. Copy/cut stay fully native (the engine's
-      // headless clipboard mirrors out to navigator.clipboard on SetData).
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey &&
-          (e.key === 'v' || e.key === 'V')) {
-        e.preventDefault();
-        void this.pasteThenKey(keyItem(e, 0));
-        return;
+    // Read from the canvas's current window, including after it was popped out.
+    let pending = false;
+    let pasteTarget = 0;
+    // A click can switch tabs or editors while a large image is in flight.
+    on('pointerdown', () => { pasteTarget++; });
+    on('blur', () => { pasteTarget++; });
+    const pasteThenKey = async (key: Cmd, data: DataTransfer) => {
+      if (pending) return;
+      pending = true;
+      const doc = c.ownerDocument, target = pasteTarget;
+      const active = () => target === pasteTarget && this.detach.length > 0 && c.ownerDocument === doc &&
+        doc.activeElement === c && doc.hasFocus();
+      try {
+        if (!active()) return;
+        const png = Array.from(data.files).find(file => file.type === 'image/png');
+        const text = png ? '' : data.getData('text/plain');
+        if (png) {
+          if (!await this.setClipboardPNG(png, active)) return;
+        } else if (!text || text.includes('\0') || await this.run({ op: OP_CLIP_SET, url: text }) === null) {
+          return;
+        }
+        // Never paste stale engine contents after a denied read or failed import.
+        if (active()) await this.run(key);
+      } catch {
+        (this.opts.printErr ?? console.warn)('[libxul] clipboard import failed');
+      } finally {
+        pending = false;
       }
-      this.run(keyItem(e, 0));
+    };
+    on('paste', e => {
       e.preventDefault();
+      if (e.isTrusted && e.clipboardData) {
+        void pasteThenKey({ op: OP_KEY, evType: 0, key: 'v', keyCode: 86, charCode: 118, modifiers: MOD_CTRL }, e.clipboardData);
+      }
+    });
+    on('keydown', (e) => {
+      pasteTarget++;
+      // Let the browser deliver a trusted paste event without clipboard-read permission.
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey &&
+          (e.key === 'v' || e.key === 'V')) return;
+      e.preventDefault();
+      this.run(keyItem(e, 0));
     });
     on('keyup', (e) => { this.run(keyItem(e, 1)); e.preventDefault(); });
     if (!c.hasAttribute('tabindex')) c.setAttribute('tabindex', '0');
   }
 
-  // Prime the engine's clipboard from the system clipboard, then forward the paste
-  // key. The serial command queue guarantees the OP_CLIP_SET lands before the key,
-  // so the engine's native cmd_paste reads the just-written text.
-  private async pasteThenKey(key: Cmd): Promise<void> {
+  private async setClipboardPNG(png: Blob, active: () => boolean): Promise<boolean> {
+    // In content-only mode OP_EVAL runs in the page itself, not a privileged window.
+    if (!this.mod?.ENV.GECKO_CHROME || !png.size || png.size > 32 * 1024 * 1024) return false;
+    const bytes = new Uint8Array(await png.arrayBuffer());
+    if (![137, 80, 78, 71, 13, 10, 26, 10].every((v, i) => bytes[i] === v)) return false;
+    // 6000 raw bytes leave room for the script in XulCmd's 8190-byte payload.
     try {
-      const clipboard = this.canvas.ownerDocument.defaultView?.navigator.clipboard;
-      const text = await clipboard?.readText();
-      if (text) await this.run({ op: OP_CLIP_SET, url: text });
-    } catch (e) {
-      (this.opts.printErr ?? ((s: string) => console.warn(s)))(
-        '[libxul] clipboard read: ' + (e instanceof Error ? e.message : String(e)));
+      for (let i = 0; i < bytes.length; i += 6000) {
+        if (!active()) return false;
+        const chunk = btoa(String.fromCharCode(...bytes.subarray(i, i + 6000)));
+        const init = i === 0 ? 'window.__geckoPastePNG = [];' : '';
+        if (await this.evalChrome(`${init}window.__geckoPastePNG.push(atob("${chunk}")); "ok"`) !== 'ok') return false;
+      }
+      if (!active()) return false;
+      return await this.evalChrome(`(() => {
+        const stream = Cc["@mozilla.org/io/string-input-stream;1"].createInstance(Ci.nsIStringInputStream);
+        stream.setByteStringData(window.__geckoPastePNG.join(""));
+        const trans = Cc["@mozilla.org/widget/transferable;1"].createInstance(Ci.nsITransferable);
+        trans.init(null);
+        trans.addDataFlavor("image/png");
+        trans.setTransferData("image/png", stream);
+        const clip = Cc["@mozilla.org/widget/clipboard;1"].getService(Ci.nsIClipboard);
+        clip.setData(trans, null, Ci.nsIClipboard.kGlobalClipboard);
+        return clip.hasDataMatchingFlavors(["image/png"], Ci.nsIClipboard.kGlobalClipboard);
+      })()`) === 'true';
+    } finally {
+      await this.evalChrome('delete window.__geckoPastePNG');
     }
-    this.run(key);
   }
 }
 
+export const nativeImageClipboard = true;
 export default Gecko;

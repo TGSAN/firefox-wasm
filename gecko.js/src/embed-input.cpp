@@ -208,8 +208,7 @@ void do_key(int evType, const char* keyUtf8, int keyCode, int charCode,
 // Store UTF-8 text on the global clipboard via the normal nsIClipboard path (the
 // headless clipboard). Used to prime the clipboard from the system clipboard
 // (navigator.clipboard) just before a native paste; see OP 9 / pasteThenKey in the
-// JS loader. HeadlessClipboard::SetNativeClipboardData also mirrors back out to
-// navigator.clipboard, which for a paste is the same text -- harmless.
+// JS loader. Mark imports so pasting text won't erase other host flavors.
 bool set_clipboard_text(const char* utf8) {
   using namespace mozilla;
   if (!utf8) return false;
@@ -221,6 +220,7 @@ bool set_clipboard_text(const char* utf8) {
   if (!trans) return false;
   trans->Init(nullptr);
   trans->AddDataFlavor(kTextMime);
+  trans->AddDataFlavor("application/x-gecko-host-paste");
   nsCOMPtr<nsISupportsString> data =
       do_CreateInstance("@mozilla.org/supports-string;1");
   if (!data) return false;

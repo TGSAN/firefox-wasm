@@ -51,7 +51,7 @@ mergeInto(LibraryManager.library, {
       if (!Ctor) { err('[wisp] Module.WispClientConnection unset; networking disabled'); return null; }
       // wisp-js requires the endpoint to end with a trailing slash; be lenient.
       if (url[url.length - 1] !== '/') url += '/';
-      var conn = { client: null, ready: false, dead: false, timer: null, pending: [], streams: {} };
+      var conn = { client: null, ready: false, dead: false, timer: null, pending: [], streams: {}, denied: new Set() };
       var client = new Ctor(url);
       conn.client = client;
       // Every failure path (ws error, ws close, handshake timeout, send failure)
@@ -107,6 +107,12 @@ mergeInto(LibraryManager.library, {
       // connect was still queued (teardown calls the pending thunk with an arg).
       var go = function (failed) {
         if (failed) { try { _wisp_set_error(id, failed); } catch (e) {} return; }
+        var target = host + ':' + (port & 0xffff);
+        if (conn.denied.has(target)) {
+          // 同步失败会让媒体请求在本地紧密重试，阻塞其他请求。已关闭的 id 由套接字表忽略。
+          setTimeout(function () { _wisp_set_error(id, 111); }, 750);
+          return;
+        }
         var stream;
         try { stream = conn.client.create_stream(host, port & 0xffff); }
         catch (e) {
@@ -129,8 +135,19 @@ mergeInto(LibraryManager.library, {
           }
         };
         // wisp-js calls onclose(reason) when the server sends CLOSE for this stream.
-        stream.onclose = function () {
-          if (conn.streams[id] === stream) { delete conn.streams[id]; try { _wisp_set_eof(id); } catch (e) {} }
+        stream.onclose = function (reason) {
+          if (conn.streams[id] !== stream) return;
+          delete conn.streams[id];
+          // 网关明确拒绝的目标短暂退避，避免媒体重试耗尽其他请求的连接配额。
+          if (reason === 0x48) {
+            if (!conn.denied.has(target)) {
+              conn.denied.add(target);
+              setTimeout(function () { conn.denied.delete(target); }, 30000);
+            }
+            _wisp_set_error(id, 111);
+          } else {
+            _wisp_set_eof(id);
+          }
         };
         // WISP TCP doesn't ack connects; treat the stream as connected once CONNECT
         // is sent (matches the old shim's optimistic OPEN). Necko's poll then sees
