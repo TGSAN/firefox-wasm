@@ -209,11 +209,18 @@ int main() {
           ok = set_dpr(g_cmd->url);
           PumpEvents();
           break;
+        case 11:  // IME composition (evType 0 start/1 update/2 commit/3 cancel; url = UTF-8)
+          ok = do_composition(g_cmd->evType, g_cmd->url);
+          PumpEvents();
+          break;
+        case 12:  // caret rect JSON of the focused editor (CSS px), "" when none
+          g_evalResult = query_caret_rect();
+          break;
       }
-      // Build the result for this op: string ops (5-8) return a UTF-8 buffer; op 9
+      // Build the result for this op: string ops (5-8, 12) return a UTF-8 buffer; op 9
       // and mirror mode paint nothing; everything else paints a frame (GPU present
       // + popup overlay, or a software BGRA blit). See each branch below.
-      if (g_cmd->op >= 5 && g_cmd->op <= 8) {
+      if ((g_cmd->op >= 5 && g_cmd->op <= 8) || g_cmd->op == 12) {
         // String results: op5 eval/serialize, op6 image / op7 css / op8 canvas
         // data-URL JSON.
         buf = (uint8_t*)g_evalResult;

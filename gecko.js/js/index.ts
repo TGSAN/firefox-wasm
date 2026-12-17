@@ -133,7 +133,7 @@ const OP = URLOFF + 8192,
   DX = OP + 40, DY = OP + 44, KEYVAL = OP + 48, CURSOR = KEYVAL + 64, TRUSTED = CURSOR + 4;
 
 const OP_LOAD = 0, OP_MOUSE = 1, OP_KEY = 2, OP_WHEEL = 3, OP_PAINT = 4, OP_EVAL = 5;
-const OP_CLIP_SET = 9, OP_SET_DPR = 10;
+const OP_CLIP_SET = 9, OP_SET_DPR = 10, OP_IME = 11, OP_CARET = 12;
 const viewportRatio = (dpr: number) => Number.isFinite(dpr) ? Math.min(3, Math.max(0.25, dpr)) : 1;
 const MOD_ALT = 0x1, MOD_CTRL = 0x2, MOD_SHIFT = 0x4, MOD_META = 0x8;
 
@@ -503,7 +503,7 @@ export class Gecko {
     set(CHARCODE, item.charCode || 0);
     set(DX, item.deltaX || 0); set(DY, item.deltaY || 0);
     set(TRUSTED, item.trusted ? 1 : 0);
-    if (item.op === OP_LOAD || item.op === OP_EVAL || item.op === OP_CLIP_SET || item.op === OP_SET_DPR) {
+    if (item.op === OP_LOAD || item.op === OP_EVAL || item.op === OP_CLIP_SET || item.op === OP_SET_DPR || item.op === OP_IME) {
       const bytes = this.enc.encode(item.url || '');
       if (bytes.length >= 8190) return null;
       u8().set(bytes, this.cmd + URLOFF); u8()[this.cmd + URLOFF + bytes.length] = 0;
@@ -526,7 +526,7 @@ export class Gecko {
     }
     if (st !== 3) return null;
     if (item.op === OP_SET_DPR) return 0;
-    if (item.op >= 5 && item.op <= 8) {
+    if ((item.op >= 5 && item.op <= 8) || item.op === OP_CARET) {
       const resPtr = i32()[(this.cmd + RES) >>> 2] >>> 0, len = i32()[(this.cmd + LEN) >>> 2] >>> 0;
       if (!resPtr || !len) return '';
       if (resPtr + len > u8().length) return null;
@@ -765,7 +765,47 @@ export class Gecko {
     on('lostpointercapture', (e) => { if (e.pointerId === drag?.pointerId) forgetDrag(); });
     on('mouseup', (e) => { if (e.button === 0) drag = undefined; });
     on('mousemove', (e) => { const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 0, x: p.x, y: p.y, buttons: e.buttons, modifiers: this.mods(e), trusted: e.isTrusted }); });
-    on('mousedown', (e) => { c.focus(); const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 1, x: p.x, y: p.y, button: e.button, buttons: e.buttons, clickCount: e.detail, modifiers: this.mods(e), trusted: e.isTrusted }); });
+    // The OS input method needs an editable element: a hidden input takes focus in
+    // place of the canvas and its composition events drive the engine's own IME
+    // composition (preedit in page, commit without touching the clipboard).
+    const doc0 = c.ownerDocument;
+    const ime = doc0.createElement('input');
+    ime.setAttribute('aria-label', '输入法');
+    ime.autocomplete = 'off';
+    ime.spellcheck = false;
+    ime.tabIndex = -1;
+    ime.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;padding:0;border:0;margin:0;' +
+      'font-size:16px;opacity:0;pointer-events:none;caret-color:transparent;background:transparent;outline:none;';
+    this.detach.push(() => ime.remove());
+    const imeKeys = new Set<string>();
+    let composing = false;
+    const focusIme = () => {
+      if (ime.previousSibling !== c) c.after(ime);
+      if (c.ownerDocument.activeElement !== ime) ime.focus({ preventScroll: true });
+    };
+    const placeIme = async () => {
+      const raw = await this.run({ op: OP_CARET });
+      if (typeof raw !== 'string' || !raw) return;
+      try {
+        const k = JSON.parse(raw) as { x: number; y: number; h: number };
+        const r = c.getBoundingClientRect();
+        const sx = r.width / (this.display?.width ?? this.W), sy = r.height / (this.display?.height ?? this.H);
+        ime.style.left = r.left + k.x * sx + 'px';
+        ime.style.top = r.top + k.y * sy + 'px';
+        ime.style.height = Math.max(1, k.h * sy) + 'px';
+      } catch { /* engine returned no caret */ }
+    };
+    ime.addEventListener('compositionstart', () => { composing = true; this.run({ op: OP_IME, evType: 0 }); void placeIme(); });
+    ime.addEventListener('compositionupdate', (e) => { this.run({ op: OP_IME, evType: 1, url: e.data }); void placeIme(); });
+    ime.addEventListener('compositionend', (e) => { composing = false; this.run({ op: OP_IME, evType: 2, url: e.data }); ime.value = ''; });
+    ime.addEventListener('input', (e) => {
+      const ie = e as InputEvent;
+      if (ie.isComposing) return;
+      if (ie.inputType === 'insertText' && ie.data) this.run({ op: OP_IME, evType: 2, url: ie.data });
+      ime.value = '';
+    });
+    on('focus', focusIme);
+    on('mousedown', (e) => { if (composing) ime.blur(); focusIme(); e.preventDefault(); const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 1, x: p.x, y: p.y, button: e.button, buttons: e.buttons, clickCount: e.detail, modifiers: this.mods(e), trusted: e.isTrusted }); });
     on('mouseup', (e) => { const p = this.xy(e); this.run({ op: OP_MOUSE, evType: 2, x: p.x, y: p.y, button: e.button, buttons: e.buttons, clickCount: e.detail, modifiers: this.mods(e), trusted: e.isTrusted }); });
     // Forward the contextmenu (evType=3) to the engine: a synthesized right
     // mousedown/up alone doesn't generate eContextMenu in the headless build, so
@@ -794,12 +834,20 @@ export class Gecko {
     // A click can switch tabs or editors while a large image is in flight.
     on('pointerdown', () => { pasteTarget++; });
     on('blur', () => { pasteTarget++; });
+    ime.addEventListener('blur', () => {
+      pasteTarget++;
+      composing = false;
+      imeKeys.clear();
+      // Losing focus mid-composition must not leave a dangling preedit in the page.
+      this.run({ op: OP_IME, evType: 3 });
+      ime.value = '';
+    });
     const pasteThenKey = async (key: Cmd, data: DataTransfer) => {
       if (pending) return;
       pending = true;
       const doc = c.ownerDocument, target = pasteTarget;
       const active = () => target === pasteTarget && this.detach.length > 0 && c.ownerDocument === doc &&
-        doc.activeElement === c && doc.hasFocus();
+        (doc.activeElement === c || doc.activeElement === ime) && doc.hasFocus();
       try {
         if (!active()) return;
         const png = Array.from(data.files).find(file => file.type === 'image/png');
@@ -817,13 +865,22 @@ export class Gecko {
         pending = false;
       }
     };
-    on('paste', e => {
+    const onKey = <K extends 'paste' | 'keydown' | 'keyup'>(t: K, h: (e: HTMLElementEventMap[K]) => void) => {
+      for (const el of [c, ime]) {
+        el.addEventListener(t, h as EventListener);
+        this.detach.push(() => el.removeEventListener(t, h as EventListener));
+      }
+    };
+    onKey('paste', e => {
       e.preventDefault();
       if (e.isTrusted && e.clipboardData) {
         void pasteThenKey({ op: OP_KEY, evType: 0, key: 'v', keyCode: 86, charCode: 118, modifiers: MOD_CTRL }, e.clipboardData);
       }
     });
-    on('keydown', (e) => {
+    onKey('keydown', (e) => {
+      // The OS input method owns this key; its result arrives as composition events.
+      // The keyup of a key the IME consumed (e.g. Enter committing) must be dropped too.
+      if (e.isComposing || e.key === 'Process' || e.keyCode === 229) { imeKeys.add(e.code); return; }
       pasteTarget++;
       // Let the browser deliver a trusted paste event without clipboard-read permission.
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey &&
@@ -831,7 +888,7 @@ export class Gecko {
       e.preventDefault();
       this.run(keyItem(e, 0));
     });
-    on('keyup', (e) => { this.run(keyItem(e, 1)); e.preventDefault(); });
+    onKey('keyup', (e) => { if (imeKeys.delete(e.code) || e.isComposing || e.key === 'Process' || e.keyCode === 229) return; this.run(keyItem(e, 1)); e.preventDefault(); });
     if (!c.hasAttribute('tabindex')) c.setAttribute('tabindex', '0');
   }
 

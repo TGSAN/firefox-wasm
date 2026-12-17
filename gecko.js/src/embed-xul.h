@@ -197,6 +197,8 @@ void do_wheel(int x, int y, double dx, double dy, int modifiers);
 void do_key(int evType, const char* keyUtf8, int keyCode, int charCode,
             int modifiers);
 bool set_clipboard_text(const char* utf8);
+bool do_composition(int evType, const char* utf8);
+char* query_caret_rect();
 
 char* mirror_collect_images();                               // embed-mirror.cpp
 char* mirror_collect_css();

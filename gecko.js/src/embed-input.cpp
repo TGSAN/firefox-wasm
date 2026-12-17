@@ -1,6 +1,10 @@
 // Input injection (synthesized mouse/keyboard/wheel) + clipboard priming. Split
 // from embed-xul.cpp. See embed-xul.h.
 #include "embed-xul.h"
+#include "mozilla/ClearOnShutdown.h"
+#include "mozilla/StaticPtr.h"
+#include "mozilla/TextEventDispatcher.h"
+#include "mozilla/TextEventDispatcherListener.h"
 // Synthesize a mouse event (evType: 0 move, 1 down, 2 up) at CSS px (x,y) and
 // dispatch it through the full event path (hit-testing, focus, click synthesis).
 void do_mouse(int evType, int x, int y, int button, int clickCount,
@@ -228,4 +232,139 @@ bool set_clipboard_text(const char* utf8) {
   trans->SetTransferData(kTextMime, ToSupports(data));
   return NS_SUCCEEDED(
       clipboard->SetData(trans, nullptr, nsIClipboard::kGlobalClipboard, nullptr));
+}
+
+// Host IME bridge. The host page owns the OS IME (a hidden <input> on the JS
+// side); we replay its composition through the widget TextEventDispatcher so the
+// focused editor sees native compositionstart/update/end and the preedit
+// underline. The listener only exists so an input transaction can begin; Gecko's
+// commit/cancel requests are honoured locally (the JS side resets its input).
+// Set when Gecko ended the composition itself (click, blur in content); the
+// host IME keeps composing until its own compositionend, which must then be
+// ignored or the preedit is inserted twice.
+namespace {
+bool sHostEnded = false;
+
+class HostIMEListener final
+    : public mozilla::widget::TextEventDispatcherListener {
+ public:
+  NS_DECL_ISUPPORTS
+  NS_IMETHOD NotifyIME(
+      mozilla::widget::TextEventDispatcher* aDispatcher,
+      const mozilla::widget::IMENotification& aNotification) override {
+    using namespace mozilla::widget;
+    if (aNotification.mMessage != REQUEST_TO_COMMIT_COMPOSITION &&
+        aNotification.mMessage != REQUEST_TO_CANCEL_COMPOSITION)
+      return NS_ERROR_NOT_IMPLEMENTED;
+    if (!aDispatcher->IsComposing()) return NS_OK;
+    sHostEnded = true;
+    RefPtr<TextEventDispatcher> d(aDispatcher);
+    nsEventStatus status = nsEventStatus_eIgnore;
+    if (aNotification.mMessage == REQUEST_TO_COMMIT_COMPOSITION) {
+      d->CommitComposition(status);
+    } else {
+      nsAutoString empty;
+      d->CommitComposition(status, &empty);
+    }
+    return NS_OK;
+  }
+  NS_IMETHOD_(mozilla::widget::IMENotificationRequests)
+  GetIMENotificationRequests() override {
+    return mozilla::widget::IMENotificationRequests();
+  }
+  NS_IMETHOD_(void)
+  OnRemovedFrom(mozilla::widget::TextEventDispatcher*) override {}
+  NS_IMETHOD_(void)
+  WillDispatchKeyboardEvent(mozilla::widget::TextEventDispatcher*,
+                            mozilla::WidgetKeyboardEvent&, uint32_t,
+                            void*) override {}
+
+ private:
+  ~HostIMEListener() = default;
+};
+NS_IMPL_ISUPPORTS(HostIMEListener,
+                  mozilla::widget::TextEventDispatcherListener,
+                  nsISupportsWeakReference)
+
+nsIWidget* focused_widget() {
+  if (!g_docShell) return nullptr;
+  mozilla::PresShell* ps = g_docShell->GetPresShell();
+  if (!ps) return nullptr;
+  nsPoint offset;
+  return nsContentUtils::GetWidget(ps, &offset);
+}
+}  // namespace
+
+// evType: 0 start, 1 update (preedit text), 2 commit (text), 3 cancel.
+// Returns false when no transaction could begin or the dispatch failed.
+bool do_composition(int evType, const char* utf8) {
+  using namespace mozilla;
+  using namespace mozilla::widget;
+  nsCOMPtr<nsIWidget> widget = focused_widget();
+  if (!widget) return false;
+  RefPtr<TextEventDispatcher> d = widget->GetTextEventDispatcher();
+  if (!d) return false;
+  static StaticRefPtr<HostIMEListener> sListener;
+  if (!sListener) {
+    sListener = new HostIMEListener();
+    ClearOnShutdown(&sListener);
+  }
+  if (NS_FAILED(d->BeginInputTransaction(sListener))) return false;
+  NS_ConvertUTF8toUTF16 text(utf8 ? utf8 : "");
+  nsAutoString empty;
+  nsEventStatus status = nsEventStatus_eIgnore;
+  switch (evType) {
+    case 0:
+      sHostEnded = false;
+      return d->IsComposing() || NS_SUCCEEDED(d->StartComposition(status));
+    case 1:
+      if (sHostEnded) return true;
+      // shortcut: one raw clause, caret at end; upgrade if IME clause/caret info is needed
+      if (text.IsEmpty()) {
+        // An emptied preedit (every char deleted) ends with nothing inserted.
+        return !d->IsComposing() ||
+               NS_SUCCEEDED(d->CommitComposition(status, &empty));
+      }
+      if (NS_FAILED(d->SetPendingCompositionString(text)) ||
+          NS_FAILED(d->AppendClauseToPendingComposition(
+              text.Length(), TextRangeType::eRawClause)) ||
+          NS_FAILED(d->SetCaretInPendingComposition(text.Length(), 0)))
+        return false;
+      return NS_SUCCEEDED(d->FlushPendingComposition(status));
+    case 2:
+      if (sHostEnded) {
+        sHostEnded = false;
+        return true;
+      }
+      if (!d->IsComposing() && text.IsEmpty()) return true;
+      return NS_SUCCEEDED(d->CommitComposition(status, &text));
+    case 3:
+      sHostEnded = false;
+      return !d->IsComposing() ||
+             NS_SUCCEEDED(d->CommitComposition(status, &empty));
+  }
+  return false;
+}
+
+// Caret rect of the focused editor in CSS px, as JSON {"x","y","w","h"};
+// nullptr when nothing editable is focused. The host moves its hidden IME input
+// there so the OS candidate window follows the caret.
+char* query_caret_rect() {
+  using namespace mozilla;
+  nsCOMPtr<nsIWidget> widget = focused_widget();
+  if (!widget) return nullptr;
+  WidgetQueryContentEvent sel(true, eQuerySelectedText, widget);
+  sel.InitForQuerySelectedText(SelectionType::eNormal);
+  widget->DispatchEvent(&sel);
+  if (sel.DidNotFindSelection()) return nullptr;
+  WidgetQueryContentEvent caret(true, eQueryCaretRect, widget);
+  caret.InitForQueryCaretRect(sel.mReply->FocusOffset());
+  widget->DispatchEvent(&caret);
+  if (caret.Failed()) return nullptr;
+  const LayoutDeviceIntRect& r = caret.mReply->mRect;
+  float s = g_dpr > 0 ? g_dpr : 1.0f;
+  char buf[128];
+  snprintf(buf, sizeof buf, "{\"x\":%.1f,\"y\":%.1f,\"w\":%.1f,\"h\":%.1f}",
+           r.x / s, r.y / s, r.width / s, r.height / s);
+  return strdup(buf);
 }
