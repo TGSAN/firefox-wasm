@@ -109,7 +109,7 @@ mergeInto(LibraryManager.library, {
         if (failed) { try { _wisp_set_error(id, failed); } catch (e) {} return; }
         var target = host + ':' + (port & 0xffff);
         if (conn.denied.has(target)) {
-          // 同步失败会让媒体请求在本地紧密重试，阻塞其他请求。已关闭的 id 由套接字表忽略。
+          // A synchronous failure makes media requests retry in a tight local loop and starve other requests. Closed ids are ignored by the socket table.
           setTimeout(function () { _wisp_set_error(id, 111); }, 750);
           return;
         }
@@ -138,7 +138,7 @@ mergeInto(LibraryManager.library, {
         stream.onclose = function (reason) {
           if (conn.streams[id] !== stream) return;
           delete conn.streams[id];
-          // 网关明确拒绝的目标短暂退避，避免媒体重试耗尽其他请求的连接配额。
+          // Back off briefly from targets the gateway explicitly rejected, so media retries do not exhaust the connection quota of other requests.
           if (reason === 0x48) {
             if (!conn.denied.has(target)) {
               conn.denied.add(target);

@@ -3,7 +3,7 @@
 <title>运行中</title>
 <body>
 <script>
-// 在内容页按 #branch、#merge、#loop、#double、#budget、#nested 或 #write 单独跑，便于核对 JIT 计数。
+// Run a single case in the content page via #branch, #merge, #loop, #double, #budget, #nested or #write, to check JIT counters.
 function branch(x) { if (x < 0) return 7 - x; return x + 2; }
 function merge(x) { const y = x < 5 ? x + 3 : x - 2; return y * 2; }
 function loop(n) { let sum = 0; for (let i = 0; i < n; ++i) sum += i; return sum; }
@@ -42,7 +42,7 @@ try {
       default: throw new Error(mode);
     }
   }
-  // 位运算不溢出，长循环仅应因预算退出。
+  // Bit operations do not overflow; the long loop should exit only because of the budget.
   if (mode === 'budget') {
     check(1048574, 1);
     if (location.search !== '?short') check(2000002, 1);

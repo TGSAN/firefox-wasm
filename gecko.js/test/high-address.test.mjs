@@ -27,17 +27,17 @@ function setup(cmd, resPtr, payload, heapLen = 0xC0000000) {
   return g;
 }
 
-test('堆超过 2GB 时 evalChrome 结果指针按无符号读取', async () => {
+test('evalChrome result pointer is read as unsigned when the heap exceeds 2GB', async () => {
   const g = setup(0x80001000, 0x90000000, new TextEncoder().encode('你好 ok'));
   assert.equal(await g.runCmd({ op: 5, url: '1' }), '你好 ok');
 });
-test('真实复现值：B站滚动后 addr=-2129153976 (无符号 2165813320), len=1360, 堆 3301048320', async () => {
+test('signed address from a real run: addr=-2129153976 (unsigned 2165813320), len=1360, heap 3301048320', async () => {
   assert.equal(2165813320 | 0, -2129153976);
   const text = 'x'.repeat(1360);
   const g = setup(0x80001000, 2165813320, new TextEncoder().encode(text), 3301048320);
   assert.equal(await g.runCmd({ op: 5, url: '1' }), text);
 });
-test('结果越界时拒读', async () => {
+test('refuses to read a result that is out of bounds', async () => {
   const g = setup(0x80001000, 0xBFFFFFF0, new Uint8Array(64));
   assert.equal(await g.runCmd({ op: 5, url: '1' }), null);
 });

@@ -532,7 +532,7 @@ export class Gecko {
       if (resPtr + len > u8().length) return null;
       return this.dec.decode(new Uint8Array(u8().subarray(resPtr, resPtr + len)));
     }
-    // 命令等待期间可能已调整画布大小；旧帧不能按新行宽绘制，即使总像素数相同。
+    // The canvas may have been resized while waiting for the command; a stale frame must not be drawn with the new row width, even if the pixel count is the same.
     const n = width === this.W && height === this.H ? this.blit() : 0;
     if (item.op === OP_MOUSE) {
       const ck = i32()[(this.cmd + CURSOR) >>> 2];

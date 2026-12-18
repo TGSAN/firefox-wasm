@@ -233,20 +233,25 @@ CHROME_EXCLUDES += \
   '/dictionaries'
 endif
 
+# The WASM embedder has no native sampler. Use the unsupported-platform path in DevTools.
 chrome-assets:
 	@if [ ! -d "$(CHROME_GRE_SRC)" ]; then \
 	  echo "chrome-assets: missing $(CHROME_GRE_SRC); build the engine first (make build)" >&2; exit 1; fi
 	@if [ ! -d "$(CHROME_FONT_SRC)" ]; then \
 	  echo "chrome-assets: missing $(CHROME_FONT_SRC); the firefox/ source checkout is required for bundled fonts" >&2; exit 1; fi
 	@if [ -f "$(CHROME_ARCHIVE)" ] && [ -f "$(CHROME_MANIFEST)" ] && \
-	  [ -z "$$(find "$(CHROME_GRE_SRC)" "$(CHROME_FONT_SRC)" -newer "$(CHROME_ARCHIVE)" -print -quit)" ] && \
-	  [ -z "$$(find "$(CHROME_GRE_SRC)" "$(CHROME_FONT_SRC)" -newer "$(CHROME_MANIFEST)" -print -quit)" ]; then \
+	  [ -z "$$(find Makefile "$(CHROME_GRE_SRC)" "$(CHROME_FONT_SRC)" -newer "$(CHROME_ARCHIVE)" -print -quit)" ] && \
+	  [ -z "$$(find Makefile "$(CHROME_GRE_SRC)" "$(CHROME_FONT_SRC)" -newer "$(CHROME_MANIFEST)" -print -quit)" ]; then \
 	  echo ">> $(CHROME_ARCHIVE) up to date"; exit 0; \
 	fi; \
 	set -e; \
 	stage=$$(mktemp -d); tarfile=$$(mktemp); \
 	trap 'rm -rf "$$stage" "$$tarfile" "$(CHROME_ARCHIVE).tmp"' EXIT; \
 	rsync -aL $(patsubst %,--exclude=%,$(CHROME_EXCLUDES)) "$(CHROME_GRE_SRC)/" "$$stage/"; \
+	perf="$$stage/browser/chrome/devtools/modules/devtools/server/actors/perf.js"; \
+	grep -Fxq 'const IS_SUPPORTED_PLATFORM = "nsIProfiler" in Ci;' "$$perf"; \
+	sed -i 's/^const IS_SUPPORTED_PLATFORM = "nsIProfiler" in Ci;$$/const IS_SUPPORTED_PLATFORM = false;/' "$$perf"; \
+	grep -Fxq 'const IS_SUPPORTED_PLATFORM = false;' "$$perf"; \
 	for dest in fonts browser/fonts; do \
 	  mkdir -p "$$stage/$$dest"; \
 	  cp "$(CHROME_FONT_SRC)"/*.ttf "$$stage/$$dest/"; \

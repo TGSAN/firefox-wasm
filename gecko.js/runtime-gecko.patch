@@ -563,7 +563,7 @@ index d903469112..047764a5c8 100644
 +          continue;
 +        }
 +      }
-+      // `return {}`：分配后紧接 Box 和 Return，期间没有 GC 或重跑点。
++      // `return {}`: Box and Return follow the allocation directly, with no GC or re-run point in between.
 +      if (it->isNewObject() && *b == graph.entryBlock()) {
 +        MInstructionIterator box = it;
 +        box++;
@@ -700,7 +700,7 @@ index d903469112..047764a5c8 100644
 +      }
 +    }
 +  }
-+  // 不让新增的直接读取依赖 helper 调用期间的 GC 根追踪。
++  // Keep the new direct read from depending on GC root tracking during the helper call.
 +  return !((propRead || stringRead) && (globalGuard || mathOp));
 +}
 +
@@ -929,7 +929,7 @@ index 6698b86bda..4d3b6153ae 100644
  
 -#if defined(XP_MACOSX) || defined(DARWIN)
 +#if defined(__EMSCRIPTEN__)
-+  // 便携解释器的嵌套调用会占用线性栈；保留一半给宿主，并遵守下方 Gecko 上限。
++  // Nested calls in the portable interpreter use the linear stack; reserve half for the host and respect the Gecko limit below.
 +  const size_t stackBytes = emscripten_stack_get_base() - emscripten_stack_get_end();
 +  const size_t kUncappedStackQuota =
 +      std::max(kDefaultStackQuota, std::min(stackBytes / 2, size_t(2 * 1024 * 1024)));

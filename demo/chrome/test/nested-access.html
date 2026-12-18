@@ -3,7 +3,7 @@
 <title>未完成</title>
 <body>
 <script>
-// 在引擎内容页执行，不能用宿主 Node 的栈代替。RC3 在有限嵌套时提前报错。
+// Runs in the engine content page; the host Node stack is not a substitute. RC3 failed early on bounded nesting.
 let node = { value: 0 };
 for (let i = 0; i < 232; ++i) {
   const prev = node;

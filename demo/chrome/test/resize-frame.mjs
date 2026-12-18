@@ -1,8 +1,8 @@
-// 运行：先构建 gecko.js，再执行 node demo/chrome/test/resize-frame.mjs。
+// Run: build gecko.js first, then node demo/chrome/test/resize-frame.mjs.
 import assert from 'node:assert/strict';
 import { Gecko } from '../../../gecko.js/dist/gecko.js';
 
-// 只模拟线程完成命令的时机；实际的 runCmd、blit 和 popup 绘制走构建后的实现。
+// Only the timing of thread command completion is simulated; runCmd, blit and popup drawing use the built implementation.
 for (const gpu of [false, true]) {
   const heap = new SharedArrayBuffer(16384), words = new Int32Array(heap);
   let draws = 0, clears = 0;
@@ -16,7 +16,7 @@ for (const gpu of [false, true]) {
   });
   const frame = async (ptr, bytes, resize = false) => {
     const pending = host.runCmd({ op: 4 });
-    if (resize) { host.W = 2; host.H = 4; } // 像素数相同，行宽不同。
+    if (resize) { host.W = 2; host.H = 4; } // Same pixel count, different row width.
     words[3] = ptr; words[4] = bytes; Atomics.store(words, 0, 3);
     await pending;
   };

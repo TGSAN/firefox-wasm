@@ -110,7 +110,7 @@ test('create_stream throw invalidates the conn', () => {
   assert.equal(t.WISP.conn, null);
 });
 
-test('明确拒绝仅对相同目标退避，过期后重新由网关判定', () => {
+test('explicit rejection backs off only the same target and is re-decided by the gateway after expiry', () => {
   const t = setup();
   t.WISP.doConnect(1, 0x04030201, 443);
   const c = t.clients[0];

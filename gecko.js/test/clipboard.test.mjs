@@ -11,7 +11,10 @@ const Input = Function('OP_KEY', 'OP_CLIP_SET', 'MOD_CTRL', `${js};return Input`
 function setup() {
   const input = new Input(), commands = [], events = {};
   input.canvas = { addEventListener(k, fn) { events[k] = fn; }, hasAttribute: () => true };
-  input.canvas.ownerDocument = { activeElement: input.canvas, hasFocus: () => true };
+  input.canvas.ownerDocument = {
+    activeElement: input.canvas, hasFocus: () => true,
+    createElement: () => ({ style: {}, setAttribute() {}, addEventListener() {} }),
+  };
   input.opts = {};
   input.mod = { ENV: { GECKO_CHROME: '1' } };
   input.detach = [];
@@ -28,7 +31,7 @@ function setup() {
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const png = new Blob([Uint8Array.of(137,80,78,71,13,10,26,10), new Uint8Array(12000)], {type:'image/png'});
 
-test('拒绝合成粘贴，仅在可信事件里导入文本', async () => {
+test('rejects synthetic paste and imports text only from trusted events', async () => {
   const {commands, events, paste} = setup();
   events.keydown({ctrlKey:true,key:'v',preventDefault:assert.fail});
   paste([], false);
@@ -36,7 +39,7 @@ test('拒绝合成粘贴，仅在可信事件里导入文本', async () => {
   paste([]); await tick();
   assert.deepEqual(commands.map(c => c.op), [9,2]);
 });
-test('PNG 分段后只粘贴一次，失焦取消', async () => {
+test('pastes a chunked PNG only once and cancels on blur', async () => {
   const {commands, events, paste} = setup();
   paste([png]); await tick();
   assert.equal(commands.filter(c => typeof c === 'string' && c.includes('atob')).length, 3);
