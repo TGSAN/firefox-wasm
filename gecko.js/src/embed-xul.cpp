@@ -252,6 +252,7 @@ int main() {
         g_cmd->resultLen = buf ? g_cmd->width * g_cmd->height * 4 : 0;
         g_cmd->state = (g_gpu ? ok : (buf != nullptr)) ? 3 : -1;  // done / error
       }
+      emscripten_futex_wake(&g_cmd->state, 1);
     }
   }
   return 0;

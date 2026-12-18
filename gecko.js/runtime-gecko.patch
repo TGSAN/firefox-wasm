@@ -1085,3 +1085,52 @@ index b948cd1065..9f98ecb4be 100644
  
    int32_t mChangeCount = 0;
  };
+diff --git a/gfx/layers/wr/WebRenderBridgeParent.cpp b/gfx/layers/wr/WebRenderBridgeParent.cpp
+index 350639e311..3510964702 100644
+--- a/gfx/layers/wr/WebRenderBridgeParent.cpp
++++ b/gfx/layers/wr/WebRenderBridgeParent.cpp
+@@ -814,7 +814,22 @@ static bool ReadRawFont(const OpAddRawFont& aOp, wr::ShmSegmentsReader& aReader,
+     return false;
+   }
+   gfxOTSExpandingMemoryStream<WROTSAlloc> output(lengthHint);
++#ifdef __EMSCRIPTEN__
++  // Bundled fonts travel as raw bytes on wasm. Preserve bitmap strikes on
++  // this second pass only; downloaded fonts still use normal OTS filtering.
++  struct BitmapFontContext final : gfxOTSContext {
++    BitmapFontContext() : gfxOTSContext(true) {}
++    ots::TableAction GetTableAction(uint32_t aTag) override {
++      if (aTag == TRUETYPE_TAG('C', 'B', 'D', 'T') ||
++          aTag == TRUETYPE_TAG('C', 'B', 'L', 'C')) {
++        return ots::TABLE_ACTION_PASSTHRU;
++      }
++      return gfxOTSContext::GetTableAction(aTag);
++    }
++  } otsContext;
++#else
+   gfxOTSContext otsContext(/* aDropShapingTables = */ true);
++#endif
+   if (!otsContext.Process(&output, source.Data(), source.Length())) {
+     gfxCriticalNote << "Failed sanitizing font " << aOp.key().mHandle;
+     return false;
+diff --git a/gfx/wr/webrender/res/ps_text_run.glsl b/gfx/wr/webrender/res/ps_text_run.glsl
+index 81c758bde5..88ae2c948b 100644
+--- a/gfx/wr/webrender/res/ps_text_run.glsl
++++ b/gfx/wr/webrender/res/ps_text_run.glsl
+@@ -292,5 +292,5 @@ Fragment text_fs(void) {
+     vec2 tc = clamp(v_uv, v_uv_bounds.xy, v_uv_bounds.zw);
+-    vec4 mask = texture(sColor0, tc);
++    vec4 mask = swizzleColor0(texture(sColor0, tc));
+     // v_mask_swizzle.z != 0 means we are using an R8 texture as alpha,
+     // and therefore must swizzle from the r channel to all channels.
+     mask = mix(mask, mask.rrrr, bvec4(v_mask_swizzle.z != 0.0));
+diff --git a/gfx/wr/webrender/res/composite.glsl b/gfx/wr/webrender/res/composite.glsl
+index a676750a70..308eda69d2 100644
+--- a/gfx/wr/webrender/res/composite.glsl
++++ b/gfx/wr/webrender/res/composite.glsl
+@@ -215,5 +215,5 @@ void main(void) {
+     vec2 uv = clamp(vUv, vUVBounds.xy, vUVBounds.zw);
+ #endif
+-    vec4 texel = TEX_SAMPLE(sColor0, uv);
++    vec4 texel = swizzleColor0(TEX_SAMPLE(sColor0, uv));
+ #ifdef WR_FEATURE_FAST_PATH
+     vec4 color = texel;

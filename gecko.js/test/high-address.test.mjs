@@ -41,3 +41,18 @@ test('refuses to read a result that is out of bounds', async () => {
   const g = setup(0x80001000, 0xBFFFFFF0, new Uint8Array(64));
   assert.equal(await g.runCmd({ op: 5, url: '1' }), null);
 });
+
+test('command completion wakes a hidden opener without polling timers', async () => {
+  const Engine = Function('setTimeout', ...Object.keys(C), `${js};return G`)(
+    () => assert.fail('opener timers may be throttled'), ...Object.values(C));
+  const words = new Int32Array(new SharedArrayBuffer(16384));
+  const g = Object.assign(new Engine(), {
+    mod: { HEAP32: words, HEAPU8: new Uint8Array(words.buffer) }, cmd: 0, W: 1, H: 1, enc: new TextEncoder(),
+  });
+  const result = g.runCmd({ op: C.OP_SET_DPR, url: '1' });
+  assert.equal(Atomics.load(words, 0), 1);
+  Atomics.store(words, 0, 2);
+  Atomics.store(words, 0, 3);
+  assert.equal(Atomics.notify(words, 0), 1);
+  assert.equal(await result, 0);
+});

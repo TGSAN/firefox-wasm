@@ -522,7 +522,14 @@ export class Gecko {
     while (performance.now() - start < 120000) {
       st = Atomics.load(i32(), (this.cmd + ST) >>> 2);
       if (st === 3 || st === -1) break;
-      await new Promise((r) => setTimeout(r, item.op === OP_LOAD ? 20 : 4));
+      // A fullscreen canvas can hide the opener and throttle its timers to 1 Hz.
+      // Wait on the observed state so a completion before registration is not lost.
+      if (typeof Atomics.waitAsync === 'function') {
+        const wait = Atomics.waitAsync(i32(), (this.cmd + ST) >>> 2, st, 1000);
+        if (wait.async) await wait.value;
+      } else {
+        await new Promise((r) => setTimeout(r, item.op === OP_LOAD ? 20 : 4));
+      }
     }
     if (st !== 3) return null;
     if (item.op === OP_SET_DPR) return 0;
