@@ -51,7 +51,7 @@ test('error invalidates once, fails queued connects, next request gets a fresh c
   t.WISP.doConnect(1, 0x04030201, 80);
   const old = t.clients[0];
   old.onerror(); old.onerror(); old.onclose();
-  assert.deepEqual(t.calls, [['error', 1, 111]]);
+  assert.deepEqual(t.calls, [['error', 1, 14]]);
   assert.equal(old.closed, 1);
   assert.equal(t.timers.size, 0);
   assert.equal(t.WISP.conn, null);
@@ -65,7 +65,7 @@ test('handshake timeout gives ETIMEDOUT and a late onopen is ignored', () => {
   const old = t.clients[0];
   const onopen = old.onopen;
   t.fire();
-  assert.deepEqual(t.calls, [['error', 1, 110]]);
+  assert.deepEqual(t.calls, [['error', 1, 73]]);
   onopen();
   assert.equal(t.calls.length, 1);
   assert.equal(old.streams.length, 0);
@@ -97,7 +97,7 @@ test('send failure invalidates the conn and errors streams', () => {
   const c = t.clients[0]; c.onopen();
   c.streams[0].send = () => { throw new Error('closed'); };
   t.WISP.doSend(1, 0, 1);
-  assert.deepEqual(t.calls.at(-1), ['error', 1, 32]);
+  assert.deepEqual(t.calls.at(-1), ['error', 1, 64]);
   assert.equal(t.WISP.conn, null);
   assert.equal(c.closed, 1);
 });
@@ -118,11 +118,11 @@ test('explicit rejection backs off only the same target and is re-decided by the
   c.streams[0].onclose(0x48);
   t.WISP.doConnect(2, 0x04030201, 443);
   assert.equal(c.streams.length, 1);
-  assert.deepEqual(t.calls.at(-1), ['error', 1, 111]);
+  assert.deepEqual(t.calls.at(-1), ['error', 1, 14]);
   const [[retryId, retry]] = [...t.timers].slice(-1);
   t.timers.delete(retryId);
   retry();
-  assert.deepEqual(t.calls.slice(-2), [['error', 1, 111], ['error', 2, 111]]);
+  assert.deepEqual(t.calls.slice(-2), [['error', 1, 14], ['error', 2, 14]]);
   t.WISP.doConnect(3, 0x04030201, 80);
   c.streams[1].onclose(2);
   assert.deepEqual(t.calls.at(-1), ['eof', 3]);

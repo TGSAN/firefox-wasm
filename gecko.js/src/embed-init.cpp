@@ -392,6 +392,8 @@ extern "C" EMSCRIPTEN_KEEPALIVE int xul_init(const char* greDir) {
     mozilla::Preferences::SetBool("media.block-autoplay-until-in-foreground", false);
     mozilla::Preferences::SetInt("media.autoplay.default", 0 /* Allowed */);
     mozilla::Preferences::SetBool("media.suspend-background-video.enabled", false);
+    // dav1d creates a decoder thread pool per AVIF image and can exhaust the shared WASM pthread budget.
+    mozilla::Preferences::SetBool("image.avif.use-dav1d", false);
     printf("xul_init: enabled media autoplay (no foreground-delay/suspend)\n");
 
     // Follow the HOST browser's prefers-color-scheme. The loader's preRun reads

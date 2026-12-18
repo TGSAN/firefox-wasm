@@ -37,6 +37,10 @@ mergeInto(LibraryManager.library, {
   // --- WISP connection state + helpers (only ever touched on R) --------------
   $WISP__deps: ['$DNS'],
   $WISP: {
+    // SocketFile passes errors directly to Emscripten libc, not Linux libc.
+    ECONNREFUSED: 14,
+    ETIMEDOUT: 73,
+    EPIPE: 64,
     conn: null,
     // Lazily open the single ClientConnection to Module.wispUrl (set by index.ts,
     // which also injects the wisp-js ClientConnection class as
@@ -65,11 +69,11 @@ mergeInto(LibraryManager.library, {
         for (var i = 0; i < p.length; i++) { try { p[i](); } catch (e) {} }
       };
       client.onclose = function () { WISP.invalidate(conn, 0); };
-      client.onerror = function () { WISP.invalidate(conn, 111 /* ECONNREFUSED */); };
+      client.onerror = function () { WISP.invalidate(conn, WISP.ECONNREFUSED); };
       var ms = (typeof Module !== 'undefined' && Module.wispHandshakeTimeoutMs) || 15000;
       conn.timer = setTimeout(function () {
         conn.timer = null;
-        if (!conn.ready) WISP.invalidate(conn, 110 /* ETIMEDOUT */);
+        if (!conn.ready) WISP.invalidate(conn, WISP.ETIMEDOUT);
       }, ms);
       WISP.conn = conn;
       return conn;
@@ -90,14 +94,14 @@ mergeInto(LibraryManager.library, {
         try { errno ? _wisp_set_error(id, errno) : _wisp_set_eof(id); } catch (e) {}
       }
       var p = conn.pending; conn.pending = [];
-      for (var j = 0; j < p.length; j++) { try { p[j](errno || 111 /* ECONNREFUSED */); } catch (e) {} }
+      for (var j = 0; j < p.length; j++) { try { p[j](errno || WISP.ECONNREFUSED); } catch (e) {} }
       var c = conn.client;
       c.onopen = c.onclose = c.onerror = function () {};
       try { c.close(); } catch (e) {}
     },
     doConnect: function (id, ipBe, port) {
       var conn = WISP.ensureConn();
-      if (!conn) { try { _wisp_set_error(id, 111 /* ECONNREFUSED */); } catch (e) {} return; }
+      if (!conn) { try { _wisp_set_error(id, WISP.ECONNREFUSED); } catch (e) {} return; }
       // ipBe is network order; on little-endian wasm byte 0 is the first octet.
       var dotted = (ipBe & 0xff) + '.' + ((ipBe >>> 8) & 0xff) + '.' +
                    ((ipBe >>> 16) & 0xff) + '.' + ((ipBe >>> 24) & 0xff);
@@ -110,15 +114,15 @@ mergeInto(LibraryManager.library, {
         var target = host + ':' + (port & 0xffff);
         if (conn.denied.has(target)) {
           // A synchronous failure makes media requests retry in a tight local loop and starve other requests. Closed ids are ignored by the socket table.
-          setTimeout(function () { _wisp_set_error(id, 111); }, 750);
+          setTimeout(function () { _wisp_set_error(id, WISP.ECONNREFUSED); }, 750);
           return;
         }
         var stream;
         try { stream = conn.client.create_stream(host, port & 0xffff); }
         catch (e) {
           err('[wisp] create_stream failed: ' + e);
-          try { _wisp_set_error(id, 111); } catch (e2) {}
-          WISP.invalidate(conn, 111); // socket is unusable (ws.send threw)
+          try { _wisp_set_error(id, WISP.ECONNREFUSED); } catch (e2) {}
+          WISP.invalidate(conn, WISP.ECONNREFUSED); // socket is unusable (ws.send threw)
           return;
         }
         conn.streams[id] = stream;
@@ -144,7 +148,7 @@ mergeInto(LibraryManager.library, {
               conn.denied.add(target);
               setTimeout(function () { conn.denied.delete(target); }, 30000);
             }
-            _wisp_set_error(id, 111);
+            _wisp_set_error(id, WISP.ECONNREFUSED);
           } else {
             _wisp_set_eof(id);
           }
@@ -165,7 +169,7 @@ mergeInto(LibraryManager.library, {
       // control) and send it after this sync-proxied call returns, by which point
       // the heap view is no longer valid.
       try { stream.send(HEAPU8.slice(ptr, ptr + len)); }
-      catch (e) { err('[wisp] send failed: ' + e); WISP.invalidate(conn, 32 /* EPIPE */); }
+      catch (e) { err('[wisp] send failed: ' + e); WISP.invalidate(conn, WISP.EPIPE); }
     },
     doClose: function (id) {
       var conn = WISP.conn;
